@@ -1,0 +1,15 @@
+[Unit]
+Description=UziDrive System Tray Indicator
+After=graphical-session.target
+
+[Service]
+Type=simple
+WorkingDirectory=%h/Documents/Projects/UziDrive
+ExecStart=/usr/bin/python3 %h/Documents/Projects/UziDrive/uzidrive/tray.py
+Restart=always
+RestartSec=5
+Environment=PYTHONUNBUFFERED=1
+Environment=PATH=%h/.local/bin:/usr/local/bin:/usr/bin:/bin
+
+[Install]
+WantedBy=default.target
