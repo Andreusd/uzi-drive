@@ -110,9 +110,10 @@ class DBusMenu(dbus.service.Object):
     # Fixed, non-overlapping item IDs so GNOME AppIndicator never reuses a cached
     # separator widget for a clickable item when dynamic rows appear/disappear.
     ID_HEADER = 10
+    ID_SEP_TOP = 20
+    ID_DRIVE = 13
     ID_STATUS = 11
     ID_BUSY = 12
-    ID_SEP_TOP = 20
     ID_ACT_ON = 30
     ID_ACT_UNLOCK = 31
     ID_ACT_OFF = 32
@@ -131,59 +132,57 @@ class DBusMenu(dbus.service.Object):
         super().__init__(bus, object_path)
         self.app = app
         self.revision = 1
-        self.callbacks: dict[int, Callable[[], None]] = {}
+        self.callbacks: dict[int, Callable[[], None]] = {
+            self.ID_ACT_ON: self.app.turn_on_async,
+            self.ID_ACT_UNLOCK: self.app.turn_on_async,
+            self.ID_ACT_OFF: self.app.turn_off_async,
+            self.ID_ACT_OPEN: self.app.open_mountpoint,
+            self.ID_ACT_CANCEL: self.app.cancel_action,
+            self.ID_ACT_CLEAN_OFF: self.app.turn_off_async,
+            self.ID_ACT_CLEAN_ON: self.app.turn_on_async,
+            self.ID_UTIL_PW: self.app.save_password_dialog_async,
+            self.ID_UTIL_LOGS: open_terminal_logs,
+            self.ID_UTIL_CFG: open_config_file,
+            self.ID_UTIL_RESTART: self.app.restart_service,
+        }
 
-    def _item(
-        self,
-        item_id: int,
-        label: str,
-        enabled: bool = True,
-        cb: Optional[Callable[[], None]] = None,
-    ):
-        if cb is not None:
-            self.callbacks[item_id] = cb
-        return (
-            dbus.Int32(item_id),
-            dbus.Dictionary(
-                {
-                    "type": dbus.String("standard", variant_level=1),
-                    "label": dbus.String(label, variant_level=1),
-                    "enabled": dbus.Boolean(enabled, variant_level=1),
-                    "visible": dbus.Boolean(True, variant_level=1),
-                },
-                signature="sv",
-            ),
-            dbus.Array([], signature="v"),
+    def _make_item_props(self, label: str, enabled: bool = True) -> dbus.Dictionary:
+        return dbus.Dictionary(
+            {
+                "type": dbus.String("standard", variant_level=1),
+                "label": dbus.String(label, variant_level=1),
+                "enabled": dbus.Boolean(enabled, variant_level=1),
+                "visible": dbus.Boolean(True, variant_level=1),
+            },
+            signature="sv",
         )
 
-    def _separator(self, item_id: int):
-        return (
-            dbus.Int32(item_id),
-            dbus.Dictionary(
-                {
-                    "type": dbus.String("separator", variant_level=1),
-                    "visible": dbus.Boolean(True, variant_level=1),
-                },
-                signature="sv",
-            ),
-            dbus.Array([], signature="v"),
+    def _make_separator_props(self) -> dbus.Dictionary:
+        return dbus.Dictionary(
+            {
+                "type": dbus.String("separator", variant_level=1),
+                "label": dbus.String("", variant_level=1),
+                "visible": dbus.Boolean(True, variant_level=1),
+            },
+            signature="sv",
         )
 
-    @dbus.service.method("com.canonical.dbusmenu", in_signature="iias", out_signature="u(ia{sv}av)")
-    def GetLayout(self, parent_id: int, recursion_depth: int, property_names: list):
-        items = []
-        self.callbacks.clear()
+    def _build_menu_items(self) -> list[tuple[int, dbus.Dictionary]]:
+        items: list[tuple[int, dbus.Dictionary]] = []
 
         st = self.app.last_status
         op = st.operation if st else None
 
         # 1. Header
-        items.append(self._item(self.ID_HEADER, f"💾 UziDrive — {self.app.cfg.name}", enabled=False))
+        items.append((self.ID_HEADER, self._make_item_props("💾 UziDrive - External Drive Control", enabled=False)))
+        items.append((self.ID_SEP_TOP, self._make_separator_props()))
 
-        # 2. Live status summary
+        # 2. Drive section header + indented status & actions
+        items.append((self.ID_DRIVE, self._make_item_props(f"💿 {self.app.cfg.name}", enabled=False)))
+
         if op:
             op_msg = op.get("message") or op.get("action")
-            items.append(self._item(self.ID_STATUS, f"    ⏳ {op_msg}", enabled=False))
+            items.append((self.ID_STATUS, self._make_item_props(f"    ⏳ {op_msg}", enabled=False)))
         elif st:
             state_lines = {
                 DriveState.MOUNTED: "🟢 ON & Mounted",
@@ -196,56 +195,94 @@ class DBusMenu(dbus.service.Object):
             line = state_lines.get(st.state, st.state.value)
             if st.state == DriveState.MOUNTED and st.free_gb is not None:
                 line = f"🟢 ON — {st.free_gb:.0f} GB free / {st.total_gb:.0f} GB"
-            items.append(self._item(self.ID_STATUS, f"    {line}", enabled=False))
+            items.append((self.ID_STATUS, self._make_item_props(f"    {line}", enabled=False)))
 
             if st.state == DriveState.MOUNTED and st.busy_processes:
                 apps = ", ".join(sorted({b.label for b in st.busy_processes}))
-                items.append(self._item(self.ID_BUSY, f"    ⚠️ In use by: {apps}", enabled=False))
+                items.append((self.ID_BUSY, self._make_item_props(f"    ⚠️ In use by: {apps}", enabled=False)))
 
-        items.append(self._separator(self.ID_SEP_TOP))
-
-        # 3. Primary Drive Actions
+        # 3. Primary Drive Actions (sub-options under the drive)
         if op and op.get("action") == "waiting_busy":
-            items.append(self._item(self.ID_ACT_CANCEL, "❌ Cancel Power-Off", enabled=True, cb=self.app.cancel_action))
+            items.append((self.ID_ACT_CANCEL, self._make_item_props("    ❌ Cancel Power-Off", enabled=True)))
         elif op:
-            items.append(self._item(self.ID_ACT_PROGRESS, "⏳ Operation in progress...", enabled=False))
+            items.append((self.ID_ACT_PROGRESS, self._make_item_props("    ⏳ Operation in progress...", enabled=False)))
         elif st:
             if st.state in (DriveState.OFF, DriveState.DISCONNECTED):
-                items.append(self._item(self.ID_ACT_ON, "⚡ Turn ON & Mount Drive", enabled=True, cb=self.app.turn_on_async))
+                items.append((self.ID_ACT_ON, self._make_item_props("    ⚡ Turn ON & Mount Drive", enabled=True)))
             elif st.state in (DriveState.LOCKED, DriveState.UNLOCKED):
-                items.append(self._item(self.ID_ACT_UNLOCK, "🔓 Unlock & Mount Drive", enabled=True, cb=self.app.turn_on_async))
-                items.append(self._item(self.ID_ACT_OFF, "⏻ Power OFF Drive", enabled=True, cb=self.app.turn_off_async))
+                items.append((self.ID_ACT_UNLOCK, self._make_item_props("    🔓 Unlock & Mount Drive", enabled=True)))
+                items.append((self.ID_ACT_OFF, self._make_item_props("    ⏻ Power OFF Drive", enabled=True)))
             elif st.state == DriveState.MOUNTED:
-                items.append(self._item(self.ID_ACT_OFF, "⏻ Power OFF Drive", enabled=True, cb=self.app.turn_off_async))
-                items.append(self._item(self.ID_ACT_OPEN, f"📂 Open {self.app.cfg.mountpoint}", enabled=True, cb=self.app.open_mountpoint))
+                items.append((self.ID_ACT_OFF, self._make_item_props("    ⏻ Power OFF Drive", enabled=True)))
+                items.append((self.ID_ACT_OPEN, self._make_item_props(f"    📂 Open {self.app.cfg.mountpoint}", enabled=True)))
             elif st.state == DriveState.STALE:
-                items.append(self._item(self.ID_ACT_CLEAN_OFF, "🧹 Clean Stale Mount & Power OFF", enabled=True, cb=self.app.turn_off_async))
-                items.append(self._item(self.ID_ACT_CLEAN_ON, "⚡ Clean & Turn ON Drive", enabled=True, cb=self.app.turn_on_async))
+                items.append((self.ID_ACT_CLEAN_OFF, self._make_item_props("    🧹 Clean Stale Mount & Power OFF", enabled=True)))
+                items.append((self.ID_ACT_CLEAN_ON, self._make_item_props("    ⚡ Clean & Turn ON Drive", enabled=True)))
 
-        items.append(self._separator(self.ID_SEP_MID))
+        items.append((self.ID_SEP_MID, self._make_separator_props()))
 
         # 4. Utility Actions
         if not self.app.keyring_saved:
-            items.append(self._item(self.ID_UTIL_PW, "🔑 Save BitLocker Password to Keyring", enabled=True, cb=self.app.save_password_dialog_async))
+            items.append((self.ID_UTIL_PW, self._make_item_props("🔑 Save BitLocker Password to Keyring", enabled=True)))
 
-        items.append(self._item(self.ID_UTIL_LOGS, "📋 View Live Logs (Terminal)", enabled=True, cb=open_terminal_logs))
-        items.append(self._item(self.ID_UTIL_CFG, "⚙️ Edit Configuration", enabled=True, cb=open_config_file))
-        items.append(self._item(self.ID_UTIL_RESTART, "🔄 Restart Tray Service", enabled=True, cb=self.app.restart_service))
+        items.append((self.ID_UTIL_LOGS, self._make_item_props("📋 View Live Logs (Terminal)", enabled=True)))
+        items.append((self.ID_UTIL_CFG, self._make_item_props("⚙️ Edit Configuration", enabled=True)))
+        items.append((self.ID_UTIL_RESTART, self._make_item_props("🔄 Restart Service", enabled=True)))
 
-        root = (
-            dbus.Int32(0),
-            dbus.Dictionary({}, signature="sv"),
-            dbus.Array(items, signature="(ia{sv}av)"),
+        return items
+
+    @dbus.service.method("com.canonical.dbusmenu", in_signature="iias", out_signature="u(ia{sv}av)")
+    def GetLayout(self, parent_id: int, recursion_depth: int, property_names: list):
+        empty_children = dbus.Array([], signature="v")
+        menu_items = self._build_menu_items()
+
+        if int(parent_id) != 0:
+            items_by_id = dict(menu_items)
+            props = items_by_id.get(int(parent_id), dbus.Dictionary({}, signature="sv"))
+            return (dbus.UInt32(self.revision), (dbus.Int32(parent_id), props, empty_children))
+
+        children = [
+            (dbus.Int32(item_id), props, empty_children)
+            for item_id, props in menu_items
+        ]
+        root_props = dbus.Dictionary(
+            {"children-display": dbus.String("submenu", variant_level=1)},
+            signature="sv",
         )
+        root = (dbus.Int32(0), root_props, dbus.Array(children, signature="(ia{sv}av)"))
         return (dbus.UInt32(self.revision), root)
 
     @dbus.service.method("com.canonical.dbusmenu", in_signature="aias", out_signature="a(ia{sv})")
     def GetGroupProperties(self, ids: list, property_names: list):
-        return []
+        items_by_id = dict(self._build_menu_items())
+        wanted_props = set(str(p) for p in property_names) if property_names else None
+        result = []
+        for raw_id in ids:
+            item_id = int(raw_id)
+            props = items_by_id.get(item_id)
+            if props is None:
+                continue
+            if wanted_props is not None:
+                filtered = dbus.Dictionary(
+                    {k: v for k, v in props.items() if str(k) in wanted_props},
+                    signature="sv",
+                )
+            else:
+                filtered = props
+            result.append((dbus.Int32(item_id), filtered))
+        return dbus.Array(result, signature="(ia{sv})")
 
     @dbus.service.method("com.canonical.dbusmenu", in_signature="is", out_signature="v")
     def GetProperty(self, id: int, name: str):
-        return ""
+        items_by_id = dict(self._build_menu_items())
+        props = items_by_id.get(int(id))
+        if props and str(name) in props:
+            return props[str(name)]
+        return dbus.String("")
+
+    @dbus.service.method("com.canonical.dbusmenu", in_signature="i", out_signature="b")
+    def AboutToShow(self, id: int):
+        return dbus.Boolean(False)
 
     @dbus.service.method("com.canonical.dbusmenu", in_signature="isvu", out_signature="")
     def Event(self, id: int, event_id: str, data: str, timestamp: int):
