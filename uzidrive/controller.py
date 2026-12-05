@@ -439,16 +439,24 @@ def _unlock_via_udisks_dbus(crypto_dev: str, passphrase: str) -> tuple[bool, str
 
 
 def _unmount_drive(cfg: DriveConfig) -> tuple[bool, str]:
-    """Unmount the drive cleanly using udisksctl first, then root helper fallback."""
+    """Unmount the drive cleanly without triggering interactive Polkit fstab prompts."""
     if not is_mounted(cfg.mountpoint):
         return True, "already unmounted"
 
     os.sync()
 
-    # Try udisksctl first (works without sudo via Polkit)
+    # Prefer the locked-down passwordless root helper first: mounts referenced in
+    # /etc/fstab (mounted by systemd as root) cause udisksctl to pop up an interactive
+    # Polkit password dialog on GNOME, whereas our helper unmounts cleanly with zero prompt.
+    if os.path.exists(cfg.port_helper):
+        ok, msg = _run_port_helper(cfg, ["umount", cfg.mountpoint])
+        if ok and not is_mounted(cfg.mountpoint):
+            return True, "unmounted via helper"
+
+    # Fallback: udisksctl (non-interactive so it never hangs on a Polkit prompt)
     if os.path.exists(cfg.mapper_path) and shutil.which("udisksctl"):
         res = subprocess.run(
-            ["udisksctl", "unmount", "-b", cfg.mapper_path],
+            ["udisksctl", "unmount", "--no-user-interaction", "-b", cfg.mapper_path],
             capture_output=True,
             text=True,
             timeout=20,
@@ -456,7 +464,7 @@ def _unmount_drive(cfg: DriveConfig) -> tuple[bool, str]:
         if res.returncode == 0 or not is_mounted(cfg.mountpoint):
             return True, "unmounted via udisksctl"
 
-    # Try standard umount
+    # Fallback: plain umount
     res = subprocess.run(
         ["umount", cfg.mountpoint],
         capture_output=True,
@@ -465,12 +473,7 @@ def _unmount_drive(cfg: DriveConfig) -> tuple[bool, str]:
     )
     if res.returncode == 0 or not is_mounted(cfg.mountpoint):
         return True, "unmounted via umount"
-
-    # Fallback: root helper umount (handles systemd root-owned mounts)
-    ok, msg = _run_port_helper(cfg, ["umount", cfg.mountpoint])
-    if ok and not is_mounted(cfg.mountpoint):
-        return True, "unmounted via helper"
-    return False, msg or res.stderr.strip() or "Failed to unmount"
+    return False, res.stderr.strip() or "Failed to unmount"
 
 
 def _lock_drive(cfg: DriveConfig, crypto_dev: Optional[str]) -> tuple[bool, str]:
