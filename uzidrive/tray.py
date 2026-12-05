@@ -107,6 +107,26 @@ class StatusNotifierItem(dbus.service.Object):
 class DBusMenu(dbus.service.Object):
     """Implements com.canonical.dbusmenu D-Bus interface for GNOME top-panel dropdown."""
 
+    # Fixed, non-overlapping item IDs so GNOME AppIndicator never reuses a cached
+    # separator widget for a clickable item when dynamic rows appear/disappear.
+    ID_HEADER = 10
+    ID_STATUS = 11
+    ID_BUSY = 12
+    ID_SEP_TOP = 20
+    ID_ACT_ON = 30
+    ID_ACT_UNLOCK = 31
+    ID_ACT_OFF = 32
+    ID_ACT_OPEN = 33
+    ID_ACT_CANCEL = 34
+    ID_ACT_PROGRESS = 35
+    ID_ACT_CLEAN_OFF = 36
+    ID_ACT_CLEAN_ON = 37
+    ID_SEP_MID = 40
+    ID_UTIL_PW = 50
+    ID_UTIL_LOGS = 51
+    ID_UTIL_CFG = 52
+    ID_UTIL_RESTART = 53
+
     def __init__(self, bus: dbus.Bus, object_path: str, app: "UziDriveTrayApp"):
         super().__init__(bus, object_path)
         self.app = app
@@ -126,8 +146,10 @@ class DBusMenu(dbus.service.Object):
             dbus.Int32(item_id),
             dbus.Dictionary(
                 {
+                    "type": dbus.String("standard", variant_level=1),
                     "label": dbus.String(label, variant_level=1),
                     "enabled": dbus.Boolean(enabled, variant_level=1),
+                    "visible": dbus.Boolean(True, variant_level=1),
                 },
                 signature="sv",
             ),
@@ -137,7 +159,13 @@ class DBusMenu(dbus.service.Object):
     def _separator(self, item_id: int):
         return (
             dbus.Int32(item_id),
-            dbus.Dictionary({"type": dbus.String("separator", variant_level=1)}, signature="sv"),
+            dbus.Dictionary(
+                {
+                    "type": dbus.String("separator", variant_level=1),
+                    "visible": dbus.Boolean(True, variant_level=1),
+                },
+                signature="sv",
+            ),
             dbus.Array([], signature="v"),
         )
 
@@ -145,20 +173,17 @@ class DBusMenu(dbus.service.Object):
     def GetLayout(self, parent_id: int, recursion_depth: int, property_names: list):
         items = []
         self.callbacks.clear()
-        idx = 1
 
         st = self.app.last_status
         op = st.operation if st else None
 
         # 1. Header
-        items.append(self._item(idx, f"💾 UziDrive — {self.app.cfg.name}", enabled=False))
-        idx += 1
+        items.append(self._item(self.ID_HEADER, f"💾 UziDrive — {self.app.cfg.name}", enabled=False))
 
         # 2. Live status summary
         if op:
             op_msg = op.get("message") or op.get("action")
-            items.append(self._item(idx, f"    ⏳ {op_msg}", enabled=False))
-            idx += 1
+            items.append(self._item(self.ID_STATUS, f"    ⏳ {op_msg}", enabled=False))
         elif st:
             state_lines = {
                 DriveState.MOUNTED: "🟢 ON & Mounted",
@@ -171,60 +196,41 @@ class DBusMenu(dbus.service.Object):
             line = state_lines.get(st.state, st.state.value)
             if st.state == DriveState.MOUNTED and st.free_gb is not None:
                 line = f"🟢 ON — {st.free_gb:.0f} GB free / {st.total_gb:.0f} GB"
-            items.append(self._item(idx, f"    {line}", enabled=False))
-            idx += 1
+            items.append(self._item(self.ID_STATUS, f"    {line}", enabled=False))
 
             if st.state == DriveState.MOUNTED and st.busy_processes:
                 apps = ", ".join(sorted({b.label for b in st.busy_processes}))
-                items.append(self._item(idx, f"    ⚠️ In use by: {apps}", enabled=False))
-                idx += 1
+                items.append(self._item(self.ID_BUSY, f"    ⚠️ In use by: {apps}", enabled=False))
 
-        items.append(self._separator(idx))
-        idx += 1
+        items.append(self._separator(self.ID_SEP_TOP))
 
         # 3. Primary Drive Actions
         if op and op.get("action") == "waiting_busy":
-            items.append(self._item(idx, "❌ Cancel Power-Off", enabled=True, cb=self.app.cancel_action))
-            idx += 1
+            items.append(self._item(self.ID_ACT_CANCEL, "❌ Cancel Power-Off", enabled=True, cb=self.app.cancel_action))
         elif op:
-            items.append(self._item(idx, "⏳ Operation in progress...", enabled=False))
-            idx += 1
+            items.append(self._item(self.ID_ACT_PROGRESS, "⏳ Operation in progress...", enabled=False))
         elif st:
             if st.state in (DriveState.OFF, DriveState.DISCONNECTED):
-                items.append(self._item(idx, "⚡ Turn ON & Mount Drive", enabled=True, cb=self.app.turn_on_async))
-                idx += 1
+                items.append(self._item(self.ID_ACT_ON, "⚡ Turn ON & Mount Drive", enabled=True, cb=self.app.turn_on_async))
             elif st.state in (DriveState.LOCKED, DriveState.UNLOCKED):
-                items.append(self._item(idx, "🔓 Unlock & Mount Drive", enabled=True, cb=self.app.turn_on_async))
-                idx += 1
-                items.append(self._item(idx, "⏻ Power OFF Drive", enabled=True, cb=self.app.turn_off_async))
-                idx += 1
+                items.append(self._item(self.ID_ACT_UNLOCK, "🔓 Unlock & Mount Drive", enabled=True, cb=self.app.turn_on_async))
+                items.append(self._item(self.ID_ACT_OFF, "⏻ Power OFF Drive", enabled=True, cb=self.app.turn_off_async))
             elif st.state == DriveState.MOUNTED:
-                items.append(self._item(idx, "⏻ Power OFF Drive", enabled=True, cb=self.app.turn_off_async))
-                idx += 1
-                items.append(self._item(idx, f"📂 Open {self.app.cfg.mountpoint}", enabled=True, cb=self.app.open_mountpoint))
-                idx += 1
+                items.append(self._item(self.ID_ACT_OFF, "⏻ Power OFF Drive", enabled=True, cb=self.app.turn_off_async))
+                items.append(self._item(self.ID_ACT_OPEN, f"📂 Open {self.app.cfg.mountpoint}", enabled=True, cb=self.app.open_mountpoint))
             elif st.state == DriveState.STALE:
-                items.append(self._item(idx, "🧹 Clean Stale Mount & Power OFF", enabled=True, cb=self.app.turn_off_async))
-                idx += 1
-                items.append(self._item(idx, "⚡ Clean & Turn ON Drive", enabled=True, cb=self.app.turn_on_async))
-                idx += 1
+                items.append(self._item(self.ID_ACT_CLEAN_OFF, "🧹 Clean Stale Mount & Power OFF", enabled=True, cb=self.app.turn_off_async))
+                items.append(self._item(self.ID_ACT_CLEAN_ON, "⚡ Clean & Turn ON Drive", enabled=True, cb=self.app.turn_on_async))
 
-        items.append(self._separator(idx))
-        idx += 1
+        items.append(self._separator(self.ID_SEP_MID))
 
         # 4. Utility Actions
         if not self.app.keyring_saved:
-            items.append(self._item(idx, "🔑 Save BitLocker Password to Keyring", enabled=True, cb=self.app.save_password_dialog_async))
-            idx += 1
+            items.append(self._item(self.ID_UTIL_PW, "🔑 Save BitLocker Password to Keyring", enabled=True, cb=self.app.save_password_dialog_async))
 
-        items.append(self._item(idx, "📋 View Live Logs (Terminal)", enabled=True, cb=open_terminal_logs))
-        idx += 1
-
-        items.append(self._item(idx, "⚙️ Edit Configuration", enabled=True, cb=open_config_file))
-        idx += 1
-
-        items.append(self._item(idx, "🔄 Restart Tray Service", enabled=True, cb=self.app.restart_service))
-        idx += 1
+        items.append(self._item(self.ID_UTIL_LOGS, "📋 View Live Logs (Terminal)", enabled=True, cb=open_terminal_logs))
+        items.append(self._item(self.ID_UTIL_CFG, "⚙️ Edit Configuration", enabled=True, cb=open_config_file))
+        items.append(self._item(self.ID_UTIL_RESTART, "🔄 Restart Tray Service", enabled=True, cb=self.app.restart_service))
 
         root = (
             dbus.Int32(0),
