@@ -196,10 +196,10 @@ class DBusMenu(dbus.service.Object):
             elif st.state in (DriveState.LOCKED, DriveState.UNLOCKED):
                 items.append(self._item(idx, "🔓 Unlock & Mount Drive", enabled=True, cb=self.app.turn_on_async))
                 idx += 1
-                items.append(self._item(idx, "⏻ Safely Power OFF Drive", enabled=True, cb=self.app.turn_off_async))
+                items.append(self._item(idx, "⏻ Power OFF Drive", enabled=True, cb=self.app.turn_off_async))
                 idx += 1
             elif st.state == DriveState.MOUNTED:
-                items.append(self._item(idx, "⏻ Safely Power OFF Drive", enabled=True, cb=self.app.turn_off_async))
+                items.append(self._item(idx, "⏻ Power OFF Drive", enabled=True, cb=self.app.turn_off_async))
                 idx += 1
                 items.append(self._item(idx, f"📂 Open {self.app.cfg.mountpoint}", enabled=True, cb=self.app.open_mountpoint))
                 idx += 1
@@ -213,9 +213,9 @@ class DBusMenu(dbus.service.Object):
         idx += 1
 
         # 4. Utility Actions
-        pw_label = "🔑 Update Saved BitLocker Password" if self.app.keyring_saved else "🔑 Save BitLocker Password to Keyring"
-        items.append(self._item(idx, pw_label, enabled=True, cb=self.app.save_password_dialog_async))
-        idx += 1
+        if not self.app.keyring_saved:
+            items.append(self._item(idx, "🔑 Save BitLocker Password to Keyring", enabled=True, cb=self.app.save_password_dialog_async))
+            idx += 1
 
         items.append(self._item(idx, "📋 View Live Logs (Terminal)", enabled=True, cb=open_terminal_logs))
         idx += 1
