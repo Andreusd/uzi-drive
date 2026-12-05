@@ -286,8 +286,26 @@ class UziDriveTrayApp:
         )
 
         self.register_tray()
+        self._watch_notifier_host()
         self.refresh_state(force_menu=True)
         GLib.timeout_add_seconds(2, self.periodic_check)
+
+    def _watch_notifier_host(self):
+        """Re-register tray & refresh keyring state when GNOME Shell / StatusNotifierWatcher starts after boot."""
+        def _on_owner_changed(name, old_owner, new_owner):
+            if new_owner and name in ("org.kde.StatusNotifierWatcher", "org.ayatana.StatusNotifierWatcher"):
+                logger.info("Detected %s startup; re-registering tray icon.", name)
+                self.keyring_saved = has_passphrase(self.cfg.crypto_uuid)
+                self.register_tray()
+                self.refresh_state(force_menu=True)
+
+        self.bus.add_signal_receiver(
+            _on_owner_changed,
+            signal_name="NameOwnerChanged",
+            dbus_interface="org.freedesktop.DBus",
+            bus_name="org.freedesktop.DBus",
+            path="/org/freedesktop/DBus",
+        )
 
     def register_tray(self):
         for watcher_name in ("org.kde.StatusNotifierWatcher", "org.ayatana.StatusNotifierWatcher"):
