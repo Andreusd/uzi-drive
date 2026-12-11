@@ -2,4 +2,7 @@
 set -euo pipefail
 PROJECT_ROOT="$HOME/Documents/Projects/UziDrive"
 export PYTHONPATH="${PROJECT_ROOT}${PYTHONPATH:+:$PYTHONPATH}"
+if [[ -x "${PROJECT_ROOT}/.venv/bin/python" ]]; then
+  exec "${PROJECT_ROOT}/.venv/bin/python" -m uzidrive.cli "$@"
+fi
 exec /usr/bin/python3 -m uzidrive.cli "$@"

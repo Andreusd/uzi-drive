@@ -121,6 +121,11 @@ def main(argv: list[str] | None = None) -> int:
     sub.add_parser("config-path", help="Print path to config.json")
     sub.add_parser("tray", help="Launch the system tray indicator in foreground")
 
+    p_serve = sub.add_parser("serve", help="Run the UziDrive web server (and optional tray)")
+    p_serve.add_argument("--host", default=None, help="Bind host (default from config: 0.0.0.0)")
+    p_serve.add_argument("--port", type=int, default=None, help="Bind port (default from config: 8001)")
+    p_serve.add_argument("--no-tray", action="store_true", help="Run web server without system tray")
+
     args = parser.parse_args(argv)
     app_cfg = load_app_config()
 
@@ -261,6 +266,12 @@ def main(argv: list[str] | None = None) -> int:
         from .tray import run_tray
 
         run_tray()
+        return 0
+
+    if args.command == "serve":
+        from .server import run_server
+
+        run_server(host=args.host, port=args.port, enable_tray=not args.no_tray)
         return 0
 
     return 1

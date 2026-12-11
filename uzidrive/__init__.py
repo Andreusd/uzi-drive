@@ -1,3 +1,3 @@
-"""UziDrive — Programmatic multi-drive power, BitLocker auto-unlock, and tray control for external USB HDDs."""
+"""UziDrive — Programmatic multi-drive power, BitLocker auto-unlock, Web File Explorer, and tray control."""
 
-__version__ = "2.0.0"
+__version__ = "3.0.0"

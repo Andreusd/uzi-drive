@@ -12,8 +12,12 @@ Built to extend external HDD lifespan by keeping drives safely spun down with th
   - Cleanly runs `sync` → unmount (supports both `/etc/fstab` `/mnt/*` mounts and UDisks2 `/run/media/*` mounts without Polkit prompts) → lock BitLocker → `udisksctl power-off` (SCSI head-park & platter spin-down) → disables both the USB 3.0 port and its USB 2.0 companion port.
 - **One-Click Power-On (`uzidrive on <drive>`):**
   - Re-enables the drive's USB ports, wakes the autosuspended USB root hub, waits for enumeration, auto-unlocks BitLocker using **GNOME Keyring** over D-Bus (never exposes the password on `argv` or disk), and mounts the filesystem.
+- **Web Dashboard & LAN File Explorer (`http://<LAN_IP>:8001`):**
+  - FastAPI + React/Vite/Tailwind v4 dark-mode interface matching `UziLibrary`.
+  - Live drive cards with storage usage bars, busy-app warnings, **Turn ON**, **Power OFF**, and **Cancel Power-Off** buttons.
+  - Full read/write path-jailed File Explorer: browse, recursive search, sort, list/grid toggle, inline media preview (HTML5 video/audio with HTTP Range seek, images, PDF, text), streaming drag-and-drop uploads, single-file & folder-ZIP downloads, new folder, rename, and delete.
 - **Native System Tray (`uzidrive.service`):**
-  - Lightweight Python `StatusNotifierItem` + `DBusMenu` tray icon (~16 MB RAM), auto re-registering across GNOME Shell restarts and boot linger.
+  - Runs unified alongside the Web UI in a single process (~50 MB RAM), with **🌐 Open UziDrive Web** right in the tray menu.
   - Zero disk I/O during status polling (never wakes sleeping drives).
   - Visual states: OFF (muted), ON & Mounted (green), Locked (amber), Waiting/Transitioning (blue), Stale/Error (red).
 

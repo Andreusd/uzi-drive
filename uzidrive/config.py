@@ -78,6 +78,8 @@ class DriveConfig:
 class AppConfig:
     version: int = 2
     notifications: bool = True
+    web_host: str = "0.0.0.0"
+    web_port: int = 8001
     drives: list[DriveConfig] = field(default_factory=lambda: [DriveConfig()])
 
 
@@ -108,10 +110,18 @@ def load_app_config(path: Path = CONFIG_PATH) -> AppConfig:
     # v2 multi-drive schema
     if isinstance(raw, dict) and isinstance(raw.get("drives"), list) and raw["drives"]:
         global_notif = bool(raw.get("notifications", True))
+        web_host = str(raw.get("web_host", "0.0.0.0"))
+        web_port = int(raw.get("web_port", 8001))
         drives = [_parse_drive(item, fallback_notifications=global_notif) for item in raw["drives"] if isinstance(item, dict)]
         if not drives:
             drives = [DriveConfig(notifications=global_notif)]
-        return AppConfig(version=int(raw.get("version", 2)), notifications=global_notif, drives=drives)
+        return AppConfig(
+            version=int(raw.get("version", 2)),
+            notifications=global_notif,
+            web_host=web_host,
+            web_port=web_port,
+            drives=drives,
+        )
 
     # Legacy v1 single-drive schema -> wrap seamlessly in AppConfig
     if isinstance(raw, dict):
@@ -127,6 +137,8 @@ def save_app_config(app_cfg: AppConfig, path: Path = CONFIG_PATH) -> None:
     payload = {
         "version": 2,
         "notifications": app_cfg.notifications,
+        "web_host": app_cfg.web_host,
+        "web_port": app_cfg.web_port,
         "drives": [asdict(d) for d in app_cfg.drives],
     }
     with path.open("w", encoding="utf-8") as fh:

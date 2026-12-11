@@ -114,6 +114,7 @@ class DBusMenu(dbus.service.Object):
 
     ID_APP_HEADER = 10
     ID_SEP_FOOTER = 9000
+    ID_UTIL_WEB = 9005
     ID_UTIL_LOGS = 9010
     ID_UTIL_CFG = 9011
     ID_UTIL_RESTART = 9012
@@ -304,9 +305,10 @@ class DBusMenu(dbus.service.Object):
             self._build_drive_section(items, idx, drv, st)
 
         items.append(self._separator(self.ID_SEP_FOOTER))
+        items.append(self._item(self.ID_UTIL_WEB, "🌐 Open UziDrive Web", enabled=True, cb=self.app.open_web_ui))
         items.append(self._item(self.ID_UTIL_LOGS, "📋 View Live Logs (Terminal)", enabled=True, cb=open_terminal_logs))
         items.append(self._item(self.ID_UTIL_CFG, "⚙️ Edit Configuration", enabled=True, cb=open_config_file))
-        items.append(self._item(self.ID_UTIL_RESTART, "🔄 Restart Tray Service", enabled=True, cb=self.app.restart_service))
+        items.append(self._item(self.ID_UTIL_RESTART, "🔄 Restart Service", enabled=True, cb=self.app.restart_service))
 
         root = (
             dbus.Int32(0),
@@ -545,14 +547,17 @@ class UziDriveTrayApp:
         if path and os.path.isdir(path):
             subprocess.Popen(["xdg-open", path])
 
+    def open_web_ui(self):
+        url = f"http://127.0.0.1:{self.app_cfg.web_port}"
+        for cmd in (["xdg-open", url], ["gio", "open", url]):
+            try:
+                subprocess.Popen(cmd)
+                return
+            except Exception:
+                pass
+
     def on_activate(self):
-        mounted = [s for s in self.last_statuses.values() if s.state == DriveState.MOUNTED]
-        if len(mounted) == 1:
-            self.open_mountpoint(mounted[0].mountpoint)
-            return
-        summary = "\n".join(f"{s.name}: {s.state.value.upper()}" for s in self.last_statuses.values())
-        first = self.app_cfg.drives[0]
-        send_notification(first, "UziDrive Status", summary or "No drives configured")
+        self.open_web_ui()
 
     def restart_service(self):
         subprocess.Popen(["systemctl", "--user", "restart", "uzidrive.service"])
@@ -578,6 +583,35 @@ def open_config_file():
     load_app_config()
     if CONFIG_PATH.exists():
         subprocess.Popen(["xdg-open", str(CONFIG_PATH)])
+
+
+def start_tray_in_background() -> Optional[UziDriveTrayApp]:
+    """Start the native system tray indicator in a daemon thread (used by uzidrive.server)."""
+    if not os.environ.get("DBUS_SESSION_BUS_ADDRESS"):
+        bus_path = f"/run/user/{os.getuid()}/bus"
+        if os.path.exists(bus_path):
+            os.environ["DBUS_SESSION_BUS_ADDRESS"] = f"unix:path={bus_path}"
+        else:
+            logger.info("No D-Bus session bus found; skipping system tray.")
+            return None
+
+    if not (Path(ICONS_DIR) / "uzidrive-on.png").exists():
+        try:
+            subprocess.run(["/usr/bin/python3", str(PROJECT_ROOT / "icons" / "generate_icons.py")], check=True)
+        except Exception as exc:
+            logger.warning("Could not auto-generate icons: %s", exc)
+
+    def _run():
+        try:
+            app = UziDriveTrayApp()
+            app.run()
+        except Exception as exc:
+            logger.warning("System tray stopped: %s", exc)
+
+    thread = threading.Thread(target=_run, name="UziDriveTray", daemon=True)
+    thread.start()
+    logger.info("UziDrive tray indicator started in background thread.")
+    return None
 
 
 def run_tray():

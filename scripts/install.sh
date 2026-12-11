@@ -8,6 +8,17 @@ TARGET_USER="${SUDO_USER:-$USER}"
 echo "=== 1. Generating tray icons ==="
 /usr/bin/python3 "${PROJECT_ROOT}/icons/generate_icons.py"
 
+echo "=== 1b. Setting up Python venv (with system D-Bus/GI packages) ==="
+if [[ ! -x "${PROJECT_ROOT}/.venv/bin/python" ]]; then
+  /usr/bin/python3 -m venv --system-site-packages "${PROJECT_ROOT}/.venv"
+fi
+"${PROJECT_ROOT}/.venv/bin/pip" install -q -r "${PROJECT_ROOT}/requirements.txt"
+
+if command -v npm >/dev/null 2>&1 && [[ -f "${PROJECT_ROOT}/client/package.json" ]]; then
+  echo "=== 1c. Building Web UI frontend ==="
+  (cd "${PROJECT_ROOT}/client" && npm install --no-audit --no-fund && npm run build)
+fi
+
 echo "=== 2. Installing CLI to ~/.local/bin/uzidrive ==="
 mkdir -p "$HOME/.local/bin"
 chmod +x "${PROJECT_ROOT}/scripts/uzidrive"

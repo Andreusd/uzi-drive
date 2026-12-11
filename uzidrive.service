@@ -1,14 +1,16 @@
 [Unit]
-Description=UziDrive System Tray Indicator
-After=graphical-session.target
+Description=UziDrive Web Service & System Tray Indicator
+After=network-online.target graphical-session.target
+Wants=network-online.target
 
 [Service]
 Type=simple
 WorkingDirectory=%h/Documents/Projects/UziDrive
-ExecStart=/usr/bin/python3 %h/Documents/Projects/UziDrive/uzidrive/tray.py
+ExecStart=%h/Documents/Projects/UziDrive/.venv/bin/python -m uzidrive.server
 Restart=always
 RestartSec=5
 Environment=PYTHONUNBUFFERED=1
+Environment=UZIDRIVE_ENABLE_TRAY=1
 Environment=PATH=%h/.local/bin:/usr/local/bin:/usr/bin:/bin
 
 [Install]
