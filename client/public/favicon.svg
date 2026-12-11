@@ -1,0 +1,30 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64">
+  <defs>
+    <linearGradient id="bg" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0%" stop-color="#f59e0b"/>
+      <stop offset="100%" stop-color="#ea580c"/>
+    </linearGradient>
+  </defs>
+  <rect width="64" height="64" rx="16" fill="url(#bg)"/>
+  <!-- External HDD silhouette -->
+  <path
+    d="M16 36 L21.5 19 C22.2 16.8 24.2 15.5 26.5 15.5 H37.5 C39.8 15.5 41.8 16.8 42.5 19 L48 36"
+    fill="none"
+    stroke="#0a0a0a"
+    stroke-width="3.6"
+    stroke-linecap="round"
+    stroke-linejoin="round"
+  />
+  <rect
+    x="14"
+    y="35"
+    width="36"
+    height="14"
+    rx="4.5"
+    fill="#0a0a0a"
+  />
+  <!-- Drive status LED -->
+  <circle cx="22.5" cy="42" r="2.6" fill="#34d399"/>
+  <!-- Vent / activity bars -->
+  <line x1="33" y1="42" x2="43" y2="42" stroke="#f59e0b" stroke-width="3" stroke-linecap="round"/>
+</svg>
