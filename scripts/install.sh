@@ -28,21 +28,28 @@ EOF
 sudo visudo -cf "$TMP_SUDOERS"
 sudo install -o root -g root -m 0440 "$TMP_SUDOERS" /etc/sudoers.d/uzidrive
 
-echo "=== 5. Cleaning any stale mount if configured & present ==="
+echo "=== 5. Cleaning any stale mounts if configured & present ==="
 CFG_FILE="$HOME/.config/uzidrive/config.json"
 if [[ -f "$CFG_FILE" ]]; then
-  MAPPER_NAME="$(/usr/bin/python3 -c 'import json,sys; print(json.load(open(sys.argv[1])).get("mapper_name",""))' "$CFG_FILE" 2>/dev/null || true)"
-  MOUNTPOINT="$(/usr/bin/python3 -c 'import json,sys; print(json.load(open(sys.argv[1])).get("mountpoint",""))' "$CFG_FILE" 2>/dev/null || true)"
-  if [[ -n "$MAPPER_NAME" && -n "$MOUNTPOINT" && -e "/dev/mapper/$MAPPER_NAME" ]]; then
-    DM_DEV="$(basename "$(readlink -f "/dev/mapper/$MAPPER_NAME")")"
-    for slave in /sys/block/"$DM_DEV"/slaves/*; do
-      if [[ -L "$slave" && ! -e "$slave" ]]; then
-        echo "Detected stale dm-crypt mapping ($DM_DEV -> missing $(basename "$slave")); cleaning up..."
-        sudo /usr/local/sbin/uzidrive-usb-port cleanup-stale "$MOUNTPOINT" "$MAPPER_NAME"
-        break
-      fi
-    done
-  fi
+  while IFS=$'\t' read -r MAPPER_NAME MOUNTPOINT; do
+    if [[ -n "$MAPPER_NAME" && "$MOUNTPOINT" == /mnt/* && -e "/dev/mapper/$MAPPER_NAME" ]]; then
+      DM_DEV="$(basename "$(readlink -f "/dev/mapper/$MAPPER_NAME")")"
+      for slave in /sys/block/"$DM_DEV"/slaves/*; do
+        if [[ -L "$slave" && ! -e "$slave" ]]; then
+          echo "Detected stale dm-crypt mapping ($DM_DEV -> missing $(basename "$slave")); cleaning up..."
+          sudo /usr/local/sbin/uzidrive-usb-port cleanup-stale "$MOUNTPOINT" "$MAPPER_NAME"
+          break
+        fi
+      done
+    fi
+  done < <(/usr/bin/python3 -c '
+import json, sys
+data = json.load(open(sys.argv[1]))
+drives = data.get("drives", [data]) if isinstance(data, dict) else []
+for d in drives:
+    if isinstance(d, dict):
+        print(f"{d.get(\"mapper_name\", \"\")}\t{d.get(\"mountpoint\", \"\")}")
+' "$CFG_FILE" 2>/dev/null || true)
 fi
 
 echo "=== 6. Installing and starting uzidrive.service (user tray) ==="

@@ -1,4 +1,4 @@
-"""Unit tests for UziDrive configuration, status detection, and busy warn-and-wait logic."""
+"""Unit tests for UziDrive multi-drive configuration, status detection, and busy warn-and-wait logic."""
 
 from __future__ import annotations
 
@@ -8,7 +8,15 @@ from pathlib import Path
 from tempfile import TemporaryDirectory
 from unittest import mock
 
-from uzidrive.config import DriveConfig, load_config, save_config
+from uzidrive.config import (
+    AppConfig,
+    DriveConfig,
+    load_app_config,
+    load_config,
+    resolve_drive,
+    save_app_config,
+    save_config,
+)
 from uzidrive.controller import (
     BusyProcess,
     DriveState,
@@ -34,11 +42,57 @@ class TestConfig(unittest.TestCase):
             self.assertEqual(reloaded.name, "Custom HDD")
             self.assertEqual(reloaded.usb3_port, "2-0:1.0/usb2-port1")
 
+    def test_v1_single_drive_migrates_seamlessly(self):
+        with TemporaryDirectory() as tmp:
+            cfg_path = Path(tmp) / "config.json"
+            cfg_path.write_text(
+                json.dumps(
+                    {
+                        "name": "Legacy Drive",
+                        "mountpoint": "/mnt/Legacy",
+                        "usb3_port": "2-0:1.0/usb2-port1",
+                    }
+                ),
+                encoding="utf-8",
+            )
+            app_cfg = load_app_config(cfg_path)
+            self.assertEqual(len(app_cfg.drives), 1)
+            self.assertEqual(app_cfg.drives[0].id, "legacy-drive")
+            self.assertEqual(app_cfg.drives[0].mountpoint, "/mnt/Legacy")
+
+    def test_multi_drive_roundtrip_and_resolution(self):
+        with TemporaryDirectory() as tmp:
+            cfg_path = Path(tmp) / "config.json"
+            d1 = DriveConfig(id="drive-a", name="Media Archive", mountpoint="/mnt/Media")
+            d2 = DriveConfig(id="drive-b", name="Backup Canvio", mountpoint="/run/media/user/Backup")
+            save_app_config(AppConfig(drives=[d1, d2]), cfg_path)
+
+            loaded = load_app_config(cfg_path)
+            self.assertEqual(len(loaded.drives), 2)
+            self.assertEqual(resolve_drive(loaded, "drive-a").name, "Media Archive")
+            self.assertEqual(resolve_drive(loaded, "canvio").id, "drive-b")
+            self.assertEqual(resolve_drive(loaded, "Backup Canvio").id, "drive-b")
+
+            with self.assertRaises(ValueError):
+                resolve_drive(loaded, None)  # multiple drives require selector
+            with self.assertRaises(ValueError):
+                resolve_drive(loaded, "drive")  # ambiguous
+            with self.assertRaises(ValueError):
+                resolve_drive(loaded, "nonexistent")
+
 
 class TestControllerStates(unittest.TestCase):
     def setUp(self):
-        self.cfg = DriveConfig(notifications=False, busy_poll_interval_sec=0.01, busy_wait_timeout_sec=1)
+        self.cfg = DriveConfig(
+            id="test-drive",
+            name="Test HDD",
+            mountpoint="/mnt/External",
+            notifications=False,
+            busy_poll_interval_sec=0.01,
+            busy_wait_timeout_sec=1,
+        )
 
+    @mock.patch("uzidrive.controller.find_active_mountpoint", return_value=None)
     @mock.patch("uzidrive.controller.is_mounted", return_value=False)
     @mock.patch("uzidrive.controller.os.path.exists", return_value=False)
     @mock.patch("uzidrive.controller.resolve_crypto_device", return_value=None)
@@ -47,8 +101,11 @@ class TestControllerStates(unittest.TestCase):
     def test_status_off(self, *_):
         st = get_status(self.cfg)
         self.assertEqual(st.state, DriveState.OFF)
+        self.assertEqual(st.drive_id, "test-drive")
         self.assertTrue(st.port_disabled)
 
+    @mock.patch("uzidrive.controller.is_mapper_stale", return_value=True)
+    @mock.patch("uzidrive.controller.find_active_mountpoint", return_value="/mnt/External")
     @mock.patch("uzidrive.controller.is_mounted", return_value=True)
     @mock.patch("uzidrive.controller.os.path.exists", return_value=True)
     @mock.patch("uzidrive.controller.resolve_crypto_device", return_value=None)
@@ -59,9 +116,10 @@ class TestControllerStates(unittest.TestCase):
         self.assertEqual(st.state, DriveState.STALE)
 
     @mock.patch("uzidrive.controller.find_busy_processes")
+    @mock.patch("uzidrive.controller.find_active_mountpoint", return_value="/mnt/External")
     @mock.patch("uzidrive.controller.is_mounted", return_value=True)
     @mock.patch("uzidrive.controller.get_status")
-    def test_power_off_no_wait_returns_busy(self, mock_status, _mock_mnt, mock_busy):
+    def test_power_off_no_wait_returns_busy(self, mock_status, _mock_mnt, _mock_active, mock_busy):
         blocker = BusyProcess(pid=1234, comm="nautilus", label="Files (nautilus)")
         mock_status.return_value = mock.MagicMock(state=DriveState.MOUNTED)
         mock_busy.return_value = [blocker]
@@ -80,12 +138,14 @@ class TestControllerStates(unittest.TestCase):
     @mock.patch("uzidrive.controller._unmount_drive", return_value=(True, "unmounted"))
     @mock.patch("uzidrive.controller.time.sleep", return_value=None)
     @mock.patch("uzidrive.controller.find_busy_processes")
+    @mock.patch("uzidrive.controller.find_active_mountpoint", return_value="/mnt/External")
     @mock.patch("uzidrive.controller.is_mounted", return_value=True)
     @mock.patch("uzidrive.controller.get_status")
     def test_power_off_waits_until_busy_clears(
         self,
         mock_status,
         _mock_mnt,
+        _mock_active,
         mock_busy,
         _mock_sleep,
         _mock_umount,
@@ -100,7 +160,6 @@ class TestControllerStates(unittest.TestCase):
             mock.MagicMock(state=DriveState.OFF),
         ]
         blocker = BusyProcess(pid=42, comm="vlc", label="VLC")
-        # Busy twice, then cleared on third poll
         mock_busy.side_effect = [[blocker], [blocker], []]
         mock_subproc.return_value = mock.MagicMock(returncode=0, stdout="", stderr="")
 
@@ -110,9 +169,10 @@ class TestControllerStates(unittest.TestCase):
         mock_helper.assert_called_once_with(self.cfg, ["off", self.cfg.usb3_port, self.cfg.usb2_port])
 
     @mock.patch("uzidrive.controller.find_busy_processes")
+    @mock.patch("uzidrive.controller.find_active_mountpoint", return_value="/mnt/External")
     @mock.patch("uzidrive.controller.is_mounted", return_value=True)
     @mock.patch("uzidrive.controller.get_status")
-    def test_power_off_cancel_aborts_wait(self, mock_status, _mock_mnt, mock_busy):
+    def test_power_off_cancel_is_per_drive(self, mock_status, _mock_mnt, _mock_active, mock_busy):
         blocker = BusyProcess(pid=99, comm="nautilus", label="Files (nautilus)")
         mock_status.return_value = mock.MagicMock(state=DriveState.MOUNTED)
         call_count = 0
@@ -120,8 +180,11 @@ class TestControllerStates(unittest.TestCase):
         def _busy(_mnt):
             nonlocal call_count
             call_count += 1
-            if call_count == 2:
-                request_cancel()
+            if call_count == 1:
+                # Cancelling a different drive should NOT cancel self.cfg
+                request_cancel("other-drive")
+            elif call_count == 2:
+                request_cancel(self.cfg.id)
             return [blocker]
 
         mock_busy.side_effect = _busy
@@ -129,8 +192,10 @@ class TestControllerStates(unittest.TestCase):
             res = power_off(self.cfg, wait_if_busy=True, timeout_sec=5)
             self.assertFalse(res.ok)
             self.assertEqual(res.code, "cancelled")
+            self.assertGreaterEqual(call_count, 2)
         finally:
-            clear_cancel()
+            clear_cancel("other-drive")
+            clear_cancel(self.cfg.id)
 
     @mock.patch("uzidrive.controller.get_passphrase", return_value=None)
     @mock.patch("uzidrive.controller.resolve_crypto_device", return_value="/dev/sdc2")

@@ -1,16 +1,19 @@
-"""Configuration management for UziDrive."""
+"""Configuration management for UziDrive (supports multiple independent drives)."""
 
 from __future__ import annotations
 
 import json
 import os
-from dataclasses import asdict, dataclass
+import re
+from dataclasses import asdict, dataclass, field
 from pathlib import Path
+from typing import Optional
 
 CONFIG_DIR = Path(os.path.expanduser("~/.config/uzidrive"))
 CONFIG_PATH = CONFIG_DIR / "config.json"
 
 DEFAULT_DRIVE_CONFIG = {
+    "id": "external",
     "name": "External HDD",
     "disk_by_id": "/dev/disk/by-id/usb-YOUR_DRIVE_ID-0:0",
     "crypto_part_suffix": "-part2",
@@ -29,8 +32,15 @@ DEFAULT_DRIVE_CONFIG = {
 }
 
 
+def slugify_drive_id(name: str) -> str:
+    """Derive a clean lowercase identifier from a drive name."""
+    slug = re.sub(r"[^a-z0-9]+", "-", name.strip().lower()).strip("-")
+    return slug or "drive"
+
+
 @dataclass
 class DriveConfig:
+    id: str = DEFAULT_DRIVE_CONFIG["id"]
     name: str = DEFAULT_DRIVE_CONFIG["name"]
     disk_by_id: str = DEFAULT_DRIVE_CONFIG["disk_by_id"]
     crypto_part_suffix: str = DEFAULT_DRIVE_CONFIG["crypto_part_suffix"]
@@ -64,32 +74,119 @@ class DriveConfig:
         return Path("/sys/bus/usb/devices") / self.usb2_port / "disable"
 
 
-def load_config(path: Path = CONFIG_PATH) -> DriveConfig:
-    """Load configuration from disk, creating defaults on first run."""
+@dataclass
+class AppConfig:
+    version: int = 2
+    notifications: bool = True
+    drives: list[DriveConfig] = field(default_factory=lambda: [DriveConfig()])
+
+
+def _parse_drive(raw: dict, fallback_notifications: bool = True) -> DriveConfig:
+    merged = dict(DEFAULT_DRIVE_CONFIG)
+    merged["notifications"] = fallback_notifications
+    for key in merged:
+        if key in raw:
+            merged[key] = raw[key]
+    if not raw.get("id"):
+        merged["id"] = slugify_drive_id(str(merged["name"]))
+    return DriveConfig(**merged)
+
+
+def load_app_config(path: Path = CONFIG_PATH) -> AppConfig:
+    """Load multi-drive configuration from disk, migrating v1 configs transparently."""
     if not path.exists():
-        cfg = DriveConfig()
-        save_config(cfg, path)
-        return cfg
+        app_cfg = AppConfig()
+        save_app_config(app_cfg, path)
+        return app_cfg
 
     try:
         with path.open("r", encoding="utf-8") as fh:
             raw = json.load(fh)
     except (OSError, json.JSONDecodeError):
-        return DriveConfig()
+        return AppConfig()
 
-    merged = dict(DEFAULT_DRIVE_CONFIG)
-    for key in merged:
-        if key in raw:
-            merged[key] = raw[key]
-    return DriveConfig(**merged)
+    # v2 multi-drive schema
+    if isinstance(raw, dict) and isinstance(raw.get("drives"), list) and raw["drives"]:
+        global_notif = bool(raw.get("notifications", True))
+        drives = [_parse_drive(item, fallback_notifications=global_notif) for item in raw["drives"] if isinstance(item, dict)]
+        if not drives:
+            drives = [DriveConfig(notifications=global_notif)]
+        return AppConfig(version=int(raw.get("version", 2)), notifications=global_notif, drives=drives)
+
+    # Legacy v1 single-drive schema -> wrap seamlessly in AppConfig
+    if isinstance(raw, dict):
+        drive = _parse_drive(raw)
+        return AppConfig(version=2, notifications=drive.notifications, drives=[drive])
+
+    return AppConfig()
+
+
+def save_app_config(app_cfg: AppConfig, path: Path = CONFIG_PATH) -> None:
+    """Persist multi-drive configuration to disk in v2 format."""
+    path.parent.mkdir(parents=True, exist_ok=True)
+    payload = {
+        "version": 2,
+        "notifications": app_cfg.notifications,
+        "drives": [asdict(d) for d in app_cfg.drives],
+    }
+    with path.open("w", encoding="utf-8") as fh:
+        json.dump(payload, fh, indent=2)
+        fh.write("\n")
+
+
+def resolve_drive(app_cfg: AppConfig, selector: Optional[str] = None) -> DriveConfig:
+    """Resolve a single DriveConfig by id, exact name, or unique case-insensitive substring."""
+    if not app_cfg.drives:
+        raise ValueError("No drives configured in UziDrive config.")
+
+    if not selector:
+        if len(app_cfg.drives) == 1:
+            return app_cfg.drives[0]
+        available = ", ".join(f"{d.id} ({d.name})" for d in app_cfg.drives)
+        raise ValueError(f"Multiple drives configured; specify one of: {available}, or pass --all.")
+
+    needle = selector.strip().lower()
+    # 1. Exact ID match
+    for d in app_cfg.drives:
+        if d.id.lower() == needle:
+            return d
+    # 2. Exact name match
+    for d in app_cfg.drives:
+        if d.name.lower() == needle:
+            return d
+    # 3. Unique substring match on ID or name
+    matches = [d for d in app_cfg.drives if needle in d.id.lower() or needle in d.name.lower()]
+    if len(matches) == 1:
+        return matches[0]
+    if len(matches) > 1:
+        names = ", ".join(f"{d.id} ({d.name})" for d in matches)
+        raise ValueError(f"Ambiguous drive '{selector}' — matches: {names}")
+
+    available = ", ".join(f"{d.id} ({d.name})" for d in app_cfg.drives)
+    raise ValueError(f"Unknown drive '{selector}'. Configured drives: {available}")
+
+
+# Backward-compatible helpers (v1 API)
+def load_config(path: Path = CONFIG_PATH) -> DriveConfig:
+    """Load the primary (first) configured drive."""
+    return load_app_config(path).drives[0]
 
 
 def save_config(cfg: DriveConfig, path: Path = CONFIG_PATH) -> None:
-    """Persist configuration to disk."""
-    path.parent.mkdir(parents=True, exist_ok=True)
-    with path.open("w", encoding="utf-8") as fh:
-        json.dump(asdict(cfg), fh, indent=2)
-        fh.write("\n")
+    """Save a single-drive configuration (updates matching drive or writes single-drive v2)."""
+    if path.exists():
+        app_cfg = load_app_config(path)
+        updated = False
+        for i, existing in enumerate(app_cfg.drives):
+            if existing.id == cfg.id or existing.crypto_uuid == cfg.crypto_uuid:
+                app_cfg.drives[i] = cfg
+                updated = True
+                break
+        if not updated:
+            app_cfg.drives.append(cfg)
+        save_app_config(app_cfg, path)
+    else:
+        save_app_config(AppConfig(notifications=cfg.notifications, drives=[cfg]), path)
 
 
 def runtime_dir() -> Path:

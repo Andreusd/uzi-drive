@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Native Linux system tray indicator (StatusNotifierItem + DBusMenu) for UziDrive."""
+"""Native Linux system tray indicator (StatusNotifierItem + DBusMenu) for UziDrive (multi-drive)."""
 
 from __future__ import annotations
 
@@ -17,7 +17,7 @@ PROJECT_ROOT = Path(__file__).resolve().parent.parent
 if str(PROJECT_ROOT) not in sys.path:
     sys.path.insert(0, str(PROJECT_ROOT))
 
-from uzidrive.config import CONFIG_PATH, DriveConfig, load_config
+from uzidrive.config import CONFIG_PATH, AppConfig, DriveConfig, load_app_config
 from uzidrive.controller import (
     DriveState,
     DriveStatus,
@@ -105,184 +105,223 @@ class StatusNotifierItem(dbus.service.Object):
 
 
 class DBusMenu(dbus.service.Object):
-    """Implements com.canonical.dbusmenu D-Bus interface for GNOME top-panel dropdown."""
+    """Implements com.canonical.dbusmenu D-Bus interface for GNOME top-panel dropdown.
 
-    # Fixed, non-overlapping item IDs so GNOME AppIndicator never reuses a cached
-    # separator widget for a clickable item when dynamic rows appear/disappear.
-    ID_HEADER = 10
-    ID_SEP_TOP = 20
-    ID_DRIVE = 13
-    ID_STATUS = 11
-    ID_BUSY = 12
-    ID_ACT_ON = 30
-    ID_ACT_UNLOCK = 31
-    ID_ACT_OFF = 32
-    ID_ACT_OPEN = 33
-    ID_ACT_CANCEL = 34
-    ID_ACT_PROGRESS = 35
-    ID_ACT_CLEAN_OFF = 36
-    ID_ACT_CLEAN_ON = 37
-    ID_SEP_MID = 40
-    ID_UTIL_PW = 50
-    ID_UTIL_LOGS = 51
-    ID_UTIL_CFG = 52
-    ID_UTIL_RESTART = 53
+    Every global item and every per-drive slot uses fixed, non-overlapping D-Bus IDs
+    (drive index i uses base = (i + 1) * 100) so GNOME AppIndicator never collides a
+    clickable item with a cached separator when dynamic rows appear/disappear.
+    """
+
+    ID_APP_HEADER = 10
+    ID_SEP_FOOTER = 9000
+    ID_UTIL_LOGS = 9010
+    ID_UTIL_CFG = 9011
+    ID_UTIL_RESTART = 9012
+
+    # Per-drive offsets added to (drive_index + 1) * 100
+    OFF_SEP = 0
+    OFF_STATUS = 10
+    OFF_BUSY = 11
+    OFF_ACT_ON = 20
+    OFF_ACT_UNLOCK = 21
+    OFF_ACT_OFF = 22
+    OFF_ACT_OPEN = 23
+    OFF_ACT_CANCEL = 24
+    OFF_ACT_PROGRESS = 25
+    OFF_ACT_CLEAN_OFF = 26
+    OFF_ACT_CLEAN_ON = 27
+    OFF_ACT_PW = 28
 
     def __init__(self, bus: dbus.Bus, object_path: str, app: "UziDriveTrayApp"):
         super().__init__(bus, object_path)
         self.app = app
         self.revision = 1
-        self.callbacks: dict[int, Callable[[], None]] = {
-            self.ID_ACT_ON: self.app.turn_on_async,
-            self.ID_ACT_UNLOCK: self.app.turn_on_async,
-            self.ID_ACT_OFF: self.app.turn_off_async,
-            self.ID_ACT_OPEN: self.app.open_mountpoint,
-            self.ID_ACT_CANCEL: self.app.cancel_action,
-            self.ID_ACT_CLEAN_OFF: self.app.turn_off_async,
-            self.ID_ACT_CLEAN_ON: self.app.turn_on_async,
-            self.ID_UTIL_PW: self.app.save_password_dialog_async,
-            self.ID_UTIL_LOGS: open_terminal_logs,
-            self.ID_UTIL_CFG: open_config_file,
-            self.ID_UTIL_RESTART: self.app.restart_service,
-        }
+        self.callbacks: dict[int, Callable[[], None]] = {}
 
-    def _make_item_props(self, label: str, enabled: bool = True) -> dbus.Dictionary:
-        return dbus.Dictionary(
-            {
-                "type": dbus.String("standard", variant_level=1),
-                "label": dbus.String(label, variant_level=1),
-                "enabled": dbus.Boolean(enabled, variant_level=1),
-                "visible": dbus.Boolean(True, variant_level=1),
-            },
-            signature="sv",
+    def _item(
+        self,
+        item_id: int,
+        label: str,
+        enabled: bool = True,
+        cb: Optional[Callable[[], None]] = None,
+    ):
+        if cb is not None:
+            self.callbacks[item_id] = cb
+        return (
+            dbus.Int32(item_id),
+            dbus.Dictionary(
+                {
+                    "type": dbus.String("standard", variant_level=1),
+                    "label": dbus.String(label, variant_level=1),
+                    "enabled": dbus.Boolean(enabled, variant_level=1),
+                    "visible": dbus.Boolean(True, variant_level=1),
+                },
+                signature="sv",
+            ),
+            dbus.Array([], signature="v"),
         )
 
-    def _make_separator_props(self) -> dbus.Dictionary:
-        return dbus.Dictionary(
-            {
-                "type": dbus.String("separator", variant_level=1),
-                "label": dbus.String("", variant_level=1),
-                "visible": dbus.Boolean(True, variant_level=1),
-            },
-            signature="sv",
+    def _separator(self, item_id: int):
+        return (
+            dbus.Int32(item_id),
+            dbus.Dictionary(
+                {
+                    "type": dbus.String("separator", variant_level=1),
+                    "visible": dbus.Boolean(True, variant_level=1),
+                },
+                signature="sv",
+            ),
+            dbus.Array([], signature="v"),
         )
 
-    def _build_menu_items(self) -> list[tuple[int, dbus.Dictionary]]:
-        items: list[tuple[int, dbus.Dictionary]] = []
-
-        st = self.app.last_status
+    def _build_drive_section(self, items: list, idx: int, drv: DriveConfig, st: Optional[DriveStatus]) -> None:
+        base = (idx + 1) * 100
+        multi = len(self.app.app_cfg.drives) > 1
+        suffix = f" {drv.name}" if multi else " Drive"
         op = st.operation if st else None
 
-        # 1. Header
-        items.append((self.ID_HEADER, self._make_item_props("💾 UziDrive - External Drive Control", enabled=False)))
-        items.append((self.ID_SEP_TOP, self._make_separator_props()))
+        items.append(self._separator(base + self.OFF_SEP))
 
-        # 2. Drive section header + indented status & actions
-        items.append((self.ID_DRIVE, self._make_item_props(f"💿 {self.app.cfg.name}", enabled=False)))
-
+        # Status line for this drive
         if op:
             op_msg = op.get("message") or op.get("action")
-            items.append((self.ID_STATUS, self._make_item_props(f"    ⏳ {op_msg}", enabled=False)))
+            items.append(self._item(base + self.OFF_STATUS, f"⏳ {drv.name} — {op_msg}", enabled=False))
         elif st:
             state_lines = {
-                DriveState.MOUNTED: "🟢 ON & Mounted",
-                DriveState.UNLOCKED: "🟡 ON (Unlocked, Not Mounted)",
-                DriveState.LOCKED: "🟡 Connected (Locked)",
-                DriveState.OFF: "⚫ OFF (USB Port Disabled)",
-                DriveState.DISCONNECTED: "⚪ Unplugged / Disconnected",
-                DriveState.STALE: "🔴 Stale Mount (Needs Cleanup)",
+                DriveState.MOUNTED: f"🟢 {drv.name} — ON",
+                DriveState.UNLOCKED: f"🟡 {drv.name} — Unlocked (Not Mounted)",
+                DriveState.LOCKED: f"🟡 {drv.name} — Connected (Locked)",
+                DriveState.OFF: f"⚫ {drv.name} — OFF",
+                DriveState.DISCONNECTED: f"⚪ {drv.name} — Unplugged",
+                DriveState.STALE: f"🔴 {drv.name} — Stale Mount",
             }
-            line = state_lines.get(st.state, st.state.value)
+            line = state_lines.get(st.state, f"{drv.name} — {st.state.value}")
             if st.state == DriveState.MOUNTED and st.free_gb is not None:
-                line = f"🟢 ON — {st.free_gb:.0f} GB free / {st.total_gb:.0f} GB"
-            items.append((self.ID_STATUS, self._make_item_props(f"    {line}", enabled=False)))
+                line = f"🟢 {drv.name} — {st.free_gb:.0f} GB free / {st.total_gb:.0f} GB"
+            items.append(self._item(base + self.OFF_STATUS, line, enabled=False))
 
             if st.state == DriveState.MOUNTED and st.busy_processes:
                 apps = ", ".join(sorted({b.label for b in st.busy_processes}))
-                items.append((self.ID_BUSY, self._make_item_props(f"    ⚠️ In use by: {apps}", enabled=False)))
+                items.append(self._item(base + self.OFF_BUSY, f"    ⚠️ In use by: {apps}", enabled=False))
 
-        # 3. Primary Drive Actions (sub-options under the drive)
+        # Action items for this drive
         if op and op.get("action") == "waiting_busy":
-            items.append((self.ID_ACT_CANCEL, self._make_item_props("    ❌ Cancel Power-Off", enabled=True)))
+            items.append(
+                self._item(
+                    base + self.OFF_ACT_CANCEL,
+                    f"    ❌ Cancel Power-Off ({drv.name})",
+                    enabled=True,
+                    cb=lambda d=drv: self.app.cancel_action(d),
+                )
+            )
         elif op:
-            items.append((self.ID_ACT_PROGRESS, self._make_item_props("    ⏳ Operation in progress...", enabled=False)))
+            items.append(self._item(base + self.OFF_ACT_PROGRESS, "    ⏳ Operation in progress...", enabled=False))
         elif st:
             if st.state in (DriveState.OFF, DriveState.DISCONNECTED):
-                items.append((self.ID_ACT_ON, self._make_item_props("    ⚡ Turn ON & Mount Drive", enabled=True)))
+                items.append(
+                    self._item(
+                        base + self.OFF_ACT_ON,
+                        f"    ⚡ Turn ON{suffix}",
+                        enabled=True,
+                        cb=lambda d=drv: self.app.turn_on_async(d),
+                    )
+                )
             elif st.state in (DriveState.LOCKED, DriveState.UNLOCKED):
-                items.append((self.ID_ACT_UNLOCK, self._make_item_props("    🔓 Unlock & Mount Drive", enabled=True)))
-                items.append((self.ID_ACT_OFF, self._make_item_props("    ⏻ Power OFF Drive", enabled=True)))
+                items.append(
+                    self._item(
+                        base + self.OFF_ACT_UNLOCK,
+                        f"    🔓 Unlock & Mount{suffix}",
+                        enabled=True,
+                        cb=lambda d=drv: self.app.turn_on_async(d),
+                    )
+                )
+                items.append(
+                    self._item(
+                        base + self.OFF_ACT_OFF,
+                        f"    ⏻ Power OFF{suffix}",
+                        enabled=True,
+                        cb=lambda d=drv: self.app.turn_off_async(d),
+                    )
+                )
             elif st.state == DriveState.MOUNTED:
-                items.append((self.ID_ACT_OFF, self._make_item_props("    ⏻ Power OFF Drive", enabled=True)))
-                items.append((self.ID_ACT_OPEN, self._make_item_props(f"    📂 Open {self.app.cfg.mountpoint}", enabled=True)))
+                items.append(
+                    self._item(
+                        base + self.OFF_ACT_OFF,
+                        f"    ⏻ Power OFF{suffix}",
+                        enabled=True,
+                        cb=lambda d=drv: self.app.turn_off_async(d),
+                    )
+                )
+                mnt = st.mountpoint or drv.mountpoint
+                items.append(
+                    self._item(
+                        base + self.OFF_ACT_OPEN,
+                        f"    📂 Open {mnt}",
+                        enabled=True,
+                        cb=lambda path=mnt: self.app.open_mountpoint(path),
+                    )
+                )
             elif st.state == DriveState.STALE:
-                items.append((self.ID_ACT_CLEAN_OFF, self._make_item_props("    🧹 Clean Stale Mount & Power OFF", enabled=True)))
-                items.append((self.ID_ACT_CLEAN_ON, self._make_item_props("    ⚡ Clean & Turn ON Drive", enabled=True)))
+                items.append(
+                    self._item(
+                        base + self.OFF_ACT_CLEAN_OFF,
+                        f"    🧹 Clean Stale Mount & Power OFF{suffix}",
+                        enabled=True,
+                        cb=lambda d=drv: self.app.turn_off_async(d),
+                    )
+                )
+                items.append(
+                    self._item(
+                        base + self.OFF_ACT_CLEAN_ON,
+                        f"    ⚡ Clean & Turn ON{suffix}",
+                        enabled=True,
+                        cb=lambda d=drv: self.app.turn_on_async(d),
+                    )
+                )
 
-        items.append((self.ID_SEP_MID, self._make_separator_props()))
-
-        # 4. Utility Actions
-        if not self.app.keyring_saved:
-            items.append((self.ID_UTIL_PW, self._make_item_props("🔑 Save BitLocker Password to Keyring", enabled=True)))
-
-        items.append((self.ID_UTIL_LOGS, self._make_item_props("📋 View Live Logs (Terminal)", enabled=True)))
-        items.append((self.ID_UTIL_CFG, self._make_item_props("⚙️ Edit Configuration", enabled=True)))
-        items.append((self.ID_UTIL_RESTART, self._make_item_props("🔄 Restart Service", enabled=True)))
-
-        return items
+        # Only show Save Password if missing from GNOME Keyring for this drive
+        if not self.app.keyring_saved.get(drv.id, False):
+            items.append(
+                self._item(
+                    base + self.OFF_ACT_PW,
+                    f"    🔑 Save BitLocker Password ({drv.name})",
+                    enabled=True,
+                    cb=lambda d=drv: self.app.save_password_dialog_async(d),
+                )
+            )
 
     @dbus.service.method("com.canonical.dbusmenu", in_signature="iias", out_signature="u(ia{sv}av)")
     def GetLayout(self, parent_id: int, recursion_depth: int, property_names: list):
-        empty_children = dbus.Array([], signature="v")
-        menu_items = self._build_menu_items()
+        items = []
+        self.callbacks.clear()
 
-        if int(parent_id) != 0:
-            items_by_id = dict(menu_items)
-            props = items_by_id.get(int(parent_id), dbus.Dictionary({}, signature="sv"))
-            return (dbus.UInt32(self.revision), (dbus.Int32(parent_id), props, empty_children))
+        drives = self.app.app_cfg.drives
+        header = "💾 UziDrive" if len(drives) > 1 else f"💾 UziDrive — {drives[0].name}"
+        items.append(self._item(self.ID_APP_HEADER, header, enabled=False))
 
-        children = [
-            (dbus.Int32(item_id), props, empty_children)
-            for item_id, props in menu_items
-        ]
-        root_props = dbus.Dictionary(
-            {"children-display": dbus.String("submenu", variant_level=1)},
-            signature="sv",
+        for idx, drv in enumerate(drives):
+            st = self.app.last_statuses.get(drv.id)
+            self._build_drive_section(items, idx, drv, st)
+
+        items.append(self._separator(self.ID_SEP_FOOTER))
+        items.append(self._item(self.ID_UTIL_LOGS, "📋 View Live Logs (Terminal)", enabled=True, cb=open_terminal_logs))
+        items.append(self._item(self.ID_UTIL_CFG, "⚙️ Edit Configuration", enabled=True, cb=open_config_file))
+        items.append(self._item(self.ID_UTIL_RESTART, "🔄 Restart Tray Service", enabled=True, cb=self.app.restart_service))
+
+        root = (
+            dbus.Int32(0),
+            dbus.Dictionary({}, signature="sv"),
+            dbus.Array(items, signature="(ia{sv}av)"),
         )
-        root = (dbus.Int32(0), root_props, dbus.Array(children, signature="(ia{sv}av)"))
         return (dbus.UInt32(self.revision), root)
 
     @dbus.service.method("com.canonical.dbusmenu", in_signature="aias", out_signature="a(ia{sv})")
     def GetGroupProperties(self, ids: list, property_names: list):
-        items_by_id = dict(self._build_menu_items())
-        wanted_props = set(str(p) for p in property_names) if property_names else None
-        result = []
-        for raw_id in ids:
-            item_id = int(raw_id)
-            props = items_by_id.get(item_id)
-            if props is None:
-                continue
-            if wanted_props is not None:
-                filtered = dbus.Dictionary(
-                    {k: v for k, v in props.items() if str(k) in wanted_props},
-                    signature="sv",
-                )
-            else:
-                filtered = props
-            result.append((dbus.Int32(item_id), filtered))
-        return dbus.Array(result, signature="(ia{sv})")
+        return []
 
     @dbus.service.method("com.canonical.dbusmenu", in_signature="is", out_signature="v")
     def GetProperty(self, id: int, name: str):
-        items_by_id = dict(self._build_menu_items())
-        props = items_by_id.get(int(id))
-        if props and str(name) in props:
-            return props[str(name)]
-        return dbus.String("")
-
-    @dbus.service.method("com.canonical.dbusmenu", in_signature="i", out_signature="b")
-    def AboutToShow(self, id: int):
-        return dbus.Boolean(False)
+        return ""
 
     @dbus.service.method("com.canonical.dbusmenu", in_signature="isvu", out_signature="")
     def Event(self, id: int, event_id: str, data: str, timestamp: int):
@@ -301,14 +340,17 @@ class DBusMenu(dbus.service.Object):
 
 
 class UziDriveTrayApp:
-    """Controller for the UziDrive system tray indicator."""
+    """Controller for the UziDrive multi-drive system tray indicator."""
 
     def __init__(self):
-        self.cfg: DriveConfig = load_config()
-        self.last_status: Optional[DriveStatus] = None
-        self.keyring_saved: bool = has_passphrase(self.cfg.crypto_uuid)
-        self._worker_lock = threading.Lock()
+        self.app_cfg: AppConfig = load_app_config()
+        self.last_statuses: dict[str, DriveStatus] = {}
+        self.keyring_saved: dict[str, bool] = {}
+        self._worker_locks: dict[str, threading.Lock] = {}
+        self._locks_guard = threading.Lock()
         self._last_signature: Optional[tuple] = None
+
+        self._refresh_keyring_cache()
 
         dbus.mainloop.glib.DBusGMainLoop(set_as_default=True)
         self.bus = dbus.SessionBus()
@@ -327,12 +369,25 @@ class UziDriveTrayApp:
         self.refresh_state(force_menu=True)
         GLib.timeout_add_seconds(2, self.periodic_check)
 
+    def _refresh_keyring_cache(self) -> None:
+        for drv in self.app_cfg.drives:
+            self.keyring_saved[drv.id] = has_passphrase(drv.crypto_uuid)
+
+    def _get_lock(self, drive_id: str) -> threading.Lock:
+        with self._locks_guard:
+            lock = self._worker_locks.get(drive_id)
+            if lock is None:
+                lock = threading.Lock()
+                self._worker_locks[drive_id] = lock
+            return lock
+
     def _watch_notifier_host(self):
         """Re-register tray & refresh keyring state when GNOME Shell / StatusNotifierWatcher starts after boot."""
+
         def _on_owner_changed(name, old_owner, new_owner):
             if new_owner and name in ("org.kde.StatusNotifierWatcher", "org.ayatana.StatusNotifierWatcher"):
                 logger.info("Detected %s startup; re-registering tray icon.", name)
-                self.keyring_saved = has_passphrase(self.cfg.crypto_uuid)
+                self._refresh_keyring_cache()
                 self.register_tray()
                 self.refresh_state(force_menu=True)
 
@@ -355,38 +410,72 @@ class UziDriveTrayApp:
                 pass
         logger.debug("StatusNotifierWatcher not found; relying on AppIndicator bus discovery.")
 
-    def _pick_icon_and_title(self, st: DriveStatus) -> tuple[str, str]:
-        if st.operation:
-            msg = st.operation.get("message") or st.operation.get("action")
+    def _pick_aggregate_icon_and_title(self, statuses: list[DriveStatus]) -> tuple[str, str]:
+        active_ops = [s for s in statuses if s.operation]
+        if active_ops:
+            s = active_ops[0]
+            msg = s.operation.get("message") or s.operation.get("action")
             return "uzidrive-busy", f"UziDrive: {msg}"
 
-        if st.state == DriveState.MOUNTED:
-            free = f" ({st.free_gb:.0f} GB free)" if st.free_gb is not None else ""
-            return "uzidrive-on", f"UziDrive: {st.name} ON{free}"
-        if st.state in (DriveState.LOCKED, DriveState.UNLOCKED):
-            return "uzidrive-locked", f"UziDrive: {st.name} Locked"
-        if st.state == DriveState.STALE:
-            return "uzidrive-error", f"UziDrive: Stale Mount ({st.name})"
-        if st.state == DriveState.DISCONNECTED:
-            return "uzidrive-off", f"UziDrive: {st.name} Unplugged"
-        return "uzidrive-off", f"UziDrive: {st.name} OFF"
+        stale = [s for s in statuses if s.state == DriveState.STALE]
+        if stale:
+            names = ", ".join(s.name for s in stale)
+            return "uzidrive-error", f"UziDrive: Stale Mount ({names})"
+
+        mounted = [s for s in statuses if s.state == DriveState.MOUNTED]
+        if mounted:
+            if len(statuses) == 1:
+                s = mounted[0]
+                free = f" ({s.free_gb:.0f} GB free)" if s.free_gb is not None else ""
+                return "uzidrive-on", f"UziDrive: {s.name} ON{free}"
+            names = ", ".join(s.name for s in mounted)
+            return "uzidrive-on", f"UziDrive: {len(mounted)}/{len(statuses)} ON ({names})"
+
+        locked = [s for s in statuses if s.state in (DriveState.LOCKED, DriveState.UNLOCKED)]
+        if locked:
+            names = ", ".join(s.name for s in locked)
+            return "uzidrive-locked", f"UziDrive: Locked ({names})"
+
+        if len(statuses) == 1:
+            s = statuses[0]
+            label = "Unplugged" if s.state == DriveState.DISCONNECTED else "OFF"
+            return "uzidrive-off", f"UziDrive: {s.name} {label}"
+        return "uzidrive-off", f"UziDrive: All {len(statuses)} drives OFF"
 
     def refresh_state(self, force_menu: bool = False):
-        self.cfg = load_config()
-        st = get_status(self.cfg, include_keyring=False)
-        self.last_status = st
+        new_cfg = load_app_config()
+        old_ids = [d.id for d in self.app_cfg.drives]
+        new_ids = [d.id for d in new_cfg.drives]
+        self.app_cfg = new_cfg
+        if old_ids != new_ids:
+            self._refresh_keyring_cache()
 
-        icon, title = self._pick_icon_and_title(st)
+        statuses: list[DriveStatus] = []
+        sig_parts = []
+        for drv in self.app_cfg.drives:
+            if drv.id not in self.keyring_saved:
+                self.keyring_saved[drv.id] = has_passphrase(drv.crypto_uuid)
+            st = get_status(drv, include_keyring=False)
+            self.last_statuses[drv.id] = st
+            statuses.append(st)
+            sig_parts.append(
+                (
+                    drv.id,
+                    drv.name,
+                    st.state.value,
+                    st.mountpoint,
+                    round(st.free_gb, 0) if st.free_gb is not None else None,
+                    tuple((b.pid, b.comm) for b in st.busy_processes),
+                    st.operation.get("action") if st.operation else None,
+                    st.operation.get("message") if st.operation else None,
+                    self.keyring_saved.get(drv.id, False),
+                )
+            )
+
+        icon, title = self._pick_aggregate_icon_and_title(statuses)
         self.sni.update_icon(icon, title)
 
-        sig = (
-            st.state.value,
-            round(st.free_gb, 0) if st.free_gb is not None else None,
-            tuple((b.pid, b.comm) for b in st.busy_processes),
-            st.operation.get("action") if st.operation else None,
-            st.operation.get("message") if st.operation else None,
-            self.keyring_saved,
-        )
+        sig = tuple(sig_parts)
         if force_menu or sig != self._last_signature:
             self._last_signature = sig
             self.menu.notify_update()
@@ -398,67 +487,72 @@ class UziDriveTrayApp:
             logger.warning("Periodic status refresh error: %s", exc)
         return True
 
-    def _run_in_worker(self, fn: Callable[[], None], name: str) -> None:
-        if not self._worker_lock.acquire(blocking=False):
-            send_notification(self.cfg, "UziDrive Busy", "Another drive operation is already running.")
+    def _run_for_drive(self, drv: DriveConfig, fn: Callable[[], None], name: str) -> None:
+        lock = self._get_lock(drv.id)
+        if not lock.acquire(blocking=False):
+            send_notification(drv, f"UziDrive — {drv.name} Busy", f"An operation is already running on {drv.name}.")
             return
 
         def _wrapped():
             try:
                 fn()
             except Exception as exc:
-                logger.exception("Tray action '%s' failed", name)
-                send_notification(self.cfg, "UziDrive Error", str(exc), urgency="critical")
+                logger.exception("Tray action '%s' failed for %s", name, drv.id)
+                send_notification(drv, f"UziDrive — {drv.name} Error", str(exc), urgency="critical")
             finally:
-                self._worker_lock.release()
+                lock.release()
                 GLib.idle_add(self.refresh_state, True)
 
-        threading.Thread(target=_wrapped, name=f"UziDrive-{name}", daemon=True).start()
+        threading.Thread(target=_wrapped, name=f"UziDrive-{drv.id}-{name}", daemon=True).start()
 
-    def turn_on_async(self):
-        logger.info("Tray action: Turn ON drive")
-        self._run_in_worker(
-            lambda: power_on(self.cfg, auto_unlock=True, prompt_gui=True),
+    def turn_on_async(self, drv: DriveConfig):
+        logger.info("Tray action: Turn ON %s", drv.id)
+        self._run_for_drive(
+            drv,
+            lambda: power_on(drv, auto_unlock=True, prompt_gui=True),
             "power-on",
         )
 
-    def turn_off_async(self):
-        logger.info("Tray action: Turn OFF drive")
-        self._run_in_worker(
-            lambda: power_off(self.cfg, wait_if_busy=True),
+    def turn_off_async(self, drv: DriveConfig):
+        logger.info("Tray action: Turn OFF %s", drv.id)
+        self._run_for_drive(
+            drv,
+            lambda: power_off(drv, wait_if_busy=True),
             "power-off",
         )
 
-    def cancel_action(self):
-        logger.info("Tray action: Cancel waiting power-off")
-        request_cancel()
+    def cancel_action(self, drv: DriveConfig):
+        logger.info("Tray action: Cancel waiting power-off for %s", drv.id)
+        request_cancel(drv.id)
         GLib.idle_add(self.refresh_state, True)
 
-    def save_password_dialog_async(self):
+    def save_password_dialog_async(self, drv: DriveConfig):
         def _prompt():
-            pw = prompt_passphrase_gui(self.cfg.name)
+            pw = prompt_passphrase_gui(drv.name)
             if not pw:
                 return
-            store_passphrase(self.cfg.crypto_uuid, self.cfg.name, pw)
-            self.keyring_saved = True
+            store_passphrase(drv.crypto_uuid, drv.name, pw)
+            self.keyring_saved[drv.id] = True
             send_notification(
-                self.cfg,
+                drv,
                 "UziDrive Keyring Updated",
-                f"Saved BitLocker password for {self.cfg.name} in GNOME Keyring.",
+                f"Saved BitLocker password for {drv.name} in GNOME Keyring.",
             )
 
-        self._run_in_worker(_prompt, "set-password")
+        self._run_for_drive(drv, _prompt, "set-password")
 
-    def open_mountpoint(self):
-        if os.path.isdir(self.cfg.mountpoint):
-            subprocess.Popen(["xdg-open", self.cfg.mountpoint])
+    def open_mountpoint(self, path: str):
+        if path and os.path.isdir(path):
+            subprocess.Popen(["xdg-open", path])
 
     def on_activate(self):
-        st = self.last_status or get_status(self.cfg)
-        if st.state == DriveState.MOUNTED:
-            self.open_mountpoint()
-        else:
-            send_notification(self.cfg, f"UziDrive — {self.cfg.name}", f"Current state: {st.state.value.upper()}")
+        mounted = [s for s in self.last_statuses.values() if s.state == DriveState.MOUNTED]
+        if len(mounted) == 1:
+            self.open_mountpoint(mounted[0].mountpoint)
+            return
+        summary = "\n".join(f"{s.name}: {s.state.value.upper()}" for s in self.last_statuses.values())
+        first = self.app_cfg.drives[0]
+        send_notification(first, "UziDrive Status", summary or "No drives configured")
 
     def restart_service(self):
         subprocess.Popen(["systemctl", "--user", "restart", "uzidrive.service"])
@@ -481,7 +575,7 @@ def open_terminal_logs():
 
 
 def open_config_file():
-    load_config()
+    load_app_config()
     if CONFIG_PATH.exists():
         subprocess.Popen(["xdg-open", str(CONFIG_PATH)])
 
@@ -491,7 +585,6 @@ def run_tray():
         level=logging.INFO,
         format="%(asctime)s [%(levelname)s] %(name)s: %(message)s",
     )
-    # Generate icons on startup if missing
     if not (Path(ICONS_DIR) / "uzidrive-on.png").exists():
         try:
             subprocess.run(["/usr/bin/python3", str(PROJECT_ROOT / "icons" / "generate_icons.py")], check=True)
