@@ -121,6 +121,7 @@ class DBusMenu(dbus.service.Object):
 
     # Per-drive offsets added to (drive_index + 1) * 100
     OFF_SEP = 0
+    OFF_DRIVE = 5
     OFF_STATUS = 10
     OFF_BUSY = 11
     OFF_ACT_ON = 20
@@ -139,191 +140,224 @@ class DBusMenu(dbus.service.Object):
         self.revision = 1
         self.callbacks: dict[int, Callable[[], None]] = {}
 
-    def _item(
+    def _make_item_props(self, label: str, enabled: bool = True) -> dbus.Dictionary:
+        return dbus.Dictionary(
+            {
+                "type": dbus.String("standard", variant_level=1),
+                "label": dbus.String(label, variant_level=1),
+                "enabled": dbus.Boolean(enabled, variant_level=1),
+                "visible": dbus.Boolean(True, variant_level=1),
+            },
+            signature="sv",
+        )
+
+    def _make_separator_props(self) -> dbus.Dictionary:
+        return dbus.Dictionary(
+            {
+                "type": dbus.String("separator", variant_level=1),
+                "label": dbus.String("", variant_level=1),
+                "visible": dbus.Boolean(True, variant_level=1),
+            },
+            signature="sv",
+        )
+
+    def _add_item(
         self,
+        items: list[tuple[int, dbus.Dictionary]],
         item_id: int,
         label: str,
         enabled: bool = True,
         cb: Optional[Callable[[], None]] = None,
-    ):
+    ) -> None:
         if cb is not None:
             self.callbacks[item_id] = cb
-        return (
-            dbus.Int32(item_id),
-            dbus.Dictionary(
-                {
-                    "type": dbus.String("standard", variant_level=1),
-                    "label": dbus.String(label, variant_level=1),
-                    "enabled": dbus.Boolean(enabled, variant_level=1),
-                    "visible": dbus.Boolean(True, variant_level=1),
-                },
-                signature="sv",
-            ),
-            dbus.Array([], signature="v"),
-        )
+        items.append((item_id, self._make_item_props(label, enabled=enabled)))
 
-    def _separator(self, item_id: int):
-        return (
-            dbus.Int32(item_id),
-            dbus.Dictionary(
-                {
-                    "type": dbus.String("separator", variant_level=1),
-                    "visible": dbus.Boolean(True, variant_level=1),
-                },
-                signature="sv",
-            ),
-            dbus.Array([], signature="v"),
-        )
-
-    def _build_drive_section(self, items: list, idx: int, drv: DriveConfig, st: Optional[DriveStatus]) -> None:
+    def _build_drive_section(
+        self,
+        items: list[tuple[int, dbus.Dictionary]],
+        idx: int,
+        drv: DriveConfig,
+        st: Optional[DriveStatus],
+    ) -> None:
         base = (idx + 1) * 100
-        multi = len(self.app.app_cfg.drives) > 1
-        suffix = f" {drv.name}" if multi else " Drive"
         op = st.operation if st else None
 
-        items.append(self._separator(base + self.OFF_SEP))
+        items.append((base + self.OFF_SEP, self._make_separator_props()))
+        self._add_item(items, base + self.OFF_DRIVE, f"💿 {drv.name}", enabled=False)
 
-        # Status line for this drive
+        # Indented live status for this drive
         if op:
             op_msg = op.get("message") or op.get("action")
-            items.append(self._item(base + self.OFF_STATUS, f"⏳ {drv.name} — {op_msg}", enabled=False))
+            self._add_item(items, base + self.OFF_STATUS, f"    ⏳ {op_msg}", enabled=False)
         elif st:
             state_lines = {
-                DriveState.MOUNTED: f"🟢 {drv.name} — ON",
-                DriveState.UNLOCKED: f"🟡 {drv.name} — Unlocked (Not Mounted)",
-                DriveState.LOCKED: f"🟡 {drv.name} — Connected (Locked)",
-                DriveState.OFF: f"⚫ {drv.name} — OFF",
-                DriveState.DISCONNECTED: f"⚪ {drv.name} — Unplugged",
-                DriveState.STALE: f"🔴 {drv.name} — Stale Mount",
+                DriveState.MOUNTED: "🟢 ON & Mounted",
+                DriveState.UNLOCKED: "🟡 ON (Unlocked, Not Mounted)",
+                DriveState.LOCKED: "🟡 Connected (Locked)",
+                DriveState.OFF: "⚫ OFF (USB Port Disabled)",
+                DriveState.DISCONNECTED: "⚪ Unplugged / Disconnected",
+                DriveState.STALE: "🔴 Stale Mount (Needs Cleanup)",
             }
-            line = state_lines.get(st.state, f"{drv.name} — {st.state.value}")
+            line = state_lines.get(st.state, st.state.value)
             if st.state == DriveState.MOUNTED and st.free_gb is not None:
-                line = f"🟢 {drv.name} — {st.free_gb:.0f} GB free / {st.total_gb:.0f} GB"
-            items.append(self._item(base + self.OFF_STATUS, line, enabled=False))
+                line = f"🟢 ON — {st.free_gb:.0f} GB free / {st.total_gb:.0f} GB"
+            self._add_item(items, base + self.OFF_STATUS, f"    {line}", enabled=False)
 
             if st.state == DriveState.MOUNTED and st.busy_processes:
                 apps = ", ".join(sorted({b.label for b in st.busy_processes}))
-                items.append(self._item(base + self.OFF_BUSY, f"    ⚠️ In use by: {apps}", enabled=False))
+                self._add_item(items, base + self.OFF_BUSY, f"    ⚠️ In use by: {apps}", enabled=False)
 
-        # Action items for this drive
+        # Indented actions for this drive
         if op and op.get("action") == "waiting_busy":
-            items.append(
-                self._item(
-                    base + self.OFF_ACT_CANCEL,
-                    f"    ❌ Cancel Power-Off ({drv.name})",
-                    enabled=True,
-                    cb=lambda d=drv: self.app.cancel_action(d),
-                )
+            self._add_item(
+                items,
+                base + self.OFF_ACT_CANCEL,
+                "    ❌ Cancel Power-Off",
+                enabled=True,
+                cb=lambda d=drv: self.app.cancel_action(d),
             )
         elif op:
-            items.append(self._item(base + self.OFF_ACT_PROGRESS, "    ⏳ Operation in progress...", enabled=False))
+            self._add_item(items, base + self.OFF_ACT_PROGRESS, "    ⏳ Operation in progress...", enabled=False)
         elif st:
             if st.state in (DriveState.OFF, DriveState.DISCONNECTED):
-                items.append(
-                    self._item(
-                        base + self.OFF_ACT_ON,
-                        f"    ⚡ Turn ON{suffix}",
-                        enabled=True,
-                        cb=lambda d=drv: self.app.turn_on_async(d),
-                    )
+                self._add_item(
+                    items,
+                    base + self.OFF_ACT_ON,
+                    "    ⚡ Turn ON & Mount Drive",
+                    enabled=True,
+                    cb=lambda d=drv: self.app.turn_on_async(d),
                 )
             elif st.state in (DriveState.LOCKED, DriveState.UNLOCKED):
-                items.append(
-                    self._item(
-                        base + self.OFF_ACT_UNLOCK,
-                        f"    🔓 Unlock & Mount{suffix}",
-                        enabled=True,
-                        cb=lambda d=drv: self.app.turn_on_async(d),
-                    )
+                self._add_item(
+                    items,
+                    base + self.OFF_ACT_UNLOCK,
+                    "    🔓 Unlock & Mount Drive",
+                    enabled=True,
+                    cb=lambda d=drv: self.app.turn_on_async(d),
                 )
-                items.append(
-                    self._item(
-                        base + self.OFF_ACT_OFF,
-                        f"    ⏻ Power OFF{suffix}",
-                        enabled=True,
-                        cb=lambda d=drv: self.app.turn_off_async(d),
-                    )
+                self._add_item(
+                    items,
+                    base + self.OFF_ACT_OFF,
+                    "    ⏻ Power OFF Drive",
+                    enabled=True,
+                    cb=lambda d=drv: self.app.turn_off_async(d),
                 )
             elif st.state == DriveState.MOUNTED:
-                items.append(
-                    self._item(
-                        base + self.OFF_ACT_OFF,
-                        f"    ⏻ Power OFF{suffix}",
-                        enabled=True,
-                        cb=lambda d=drv: self.app.turn_off_async(d),
-                    )
+                self._add_item(
+                    items,
+                    base + self.OFF_ACT_OFF,
+                    "    ⏻ Power OFF Drive",
+                    enabled=True,
+                    cb=lambda d=drv: self.app.turn_off_async(d),
                 )
                 mnt = st.mountpoint or drv.mountpoint
-                items.append(
-                    self._item(
-                        base + self.OFF_ACT_OPEN,
-                        f"    📂 Open {mnt}",
-                        enabled=True,
-                        cb=lambda path=mnt: self.app.open_mountpoint(path),
-                    )
+                self._add_item(
+                    items,
+                    base + self.OFF_ACT_OPEN,
+                    f"    📂 Open {mnt}",
+                    enabled=True,
+                    cb=lambda path=mnt: self.app.open_mountpoint(path),
                 )
             elif st.state == DriveState.STALE:
-                items.append(
-                    self._item(
-                        base + self.OFF_ACT_CLEAN_OFF,
-                        f"    🧹 Clean Stale Mount & Power OFF{suffix}",
-                        enabled=True,
-                        cb=lambda d=drv: self.app.turn_off_async(d),
-                    )
+                self._add_item(
+                    items,
+                    base + self.OFF_ACT_CLEAN_OFF,
+                    "    🧹 Clean Stale Mount & Power OFF",
+                    enabled=True,
+                    cb=lambda d=drv: self.app.turn_off_async(d),
                 )
-                items.append(
-                    self._item(
-                        base + self.OFF_ACT_CLEAN_ON,
-                        f"    ⚡ Clean & Turn ON{suffix}",
-                        enabled=True,
-                        cb=lambda d=drv: self.app.turn_on_async(d),
-                    )
+                self._add_item(
+                    items,
+                    base + self.OFF_ACT_CLEAN_ON,
+                    "    ⚡ Clean & Turn ON Drive",
+                    enabled=True,
+                    cb=lambda d=drv: self.app.turn_on_async(d),
                 )
 
         # Only show Save Password if missing from GNOME Keyring for this drive
         if not self.app.keyring_saved.get(drv.id, False):
-            items.append(
-                self._item(
-                    base + self.OFF_ACT_PW,
-                    f"    🔑 Save BitLocker Password ({drv.name})",
-                    enabled=True,
-                    cb=lambda d=drv: self.app.save_password_dialog_async(d),
-                )
+            self._add_item(
+                items,
+                base + self.OFF_ACT_PW,
+                "    🔑 Save BitLocker Password to Keyring",
+                enabled=True,
+                cb=lambda d=drv: self.app.save_password_dialog_async(d),
             )
 
-    @dbus.service.method("com.canonical.dbusmenu", in_signature="iias", out_signature="u(ia{sv}av)")
-    def GetLayout(self, parent_id: int, recursion_depth: int, property_names: list):
-        items = []
+    def _build_menu_items(self) -> list[tuple[int, dbus.Dictionary]]:
+        items: list[tuple[int, dbus.Dictionary]] = []
         self.callbacks.clear()
 
-        drives = self.app.app_cfg.drives
-        header = "💾 UziDrive" if len(drives) > 1 else f"💾 UziDrive — {drives[0].name}"
-        items.append(self._item(self.ID_APP_HEADER, header, enabled=False))
+        # 1. Header
+        self._add_item(items, self.ID_APP_HEADER, "💾 UziDrive - External Drive Control", enabled=False)
 
-        for idx, drv in enumerate(drives):
+        # 2. Per-drive sections
+        for idx, drv in enumerate(self.app.app_cfg.drives):
             st = self.app.last_statuses.get(drv.id)
             self._build_drive_section(items, idx, drv, st)
 
-        items.append(self._separator(self.ID_SEP_FOOTER))
-        items.append(self._item(self.ID_UTIL_WEB, "🌐 Open UziDrive Web", enabled=True, cb=self.app.open_web_ui))
-        items.append(self._item(self.ID_UTIL_LOGS, "📋 View Live Logs (Terminal)", enabled=True, cb=open_terminal_logs))
-        items.append(self._item(self.ID_UTIL_CFG, "⚙️ Edit Configuration", enabled=True, cb=open_config_file))
-        items.append(self._item(self.ID_UTIL_RESTART, "🔄 Restart Service", enabled=True, cb=self.app.restart_service))
+        # 3. Utility footer
+        items.append((self.ID_SEP_FOOTER, self._make_separator_props()))
+        self._add_item(items, self.ID_UTIL_WEB, "🌐 Open UziDrive Web", enabled=True, cb=self.app.open_web_ui)
+        self._add_item(items, self.ID_UTIL_LOGS, "📋 View Live Logs (Terminal)", enabled=True, cb=open_terminal_logs)
+        self._add_item(items, self.ID_UTIL_CFG, "⚙️ Edit Configuration", enabled=True, cb=open_config_file)
+        self._add_item(items, self.ID_UTIL_RESTART, "🔄 Restart Service", enabled=True, cb=self.app.restart_service)
 
-        root = (
-            dbus.Int32(0),
-            dbus.Dictionary({}, signature="sv"),
-            dbus.Array(items, signature="(ia{sv}av)"),
+        return items
+
+    @dbus.service.method("com.canonical.dbusmenu", in_signature="iias", out_signature="u(ia{sv}av)")
+    def GetLayout(self, parent_id: int, recursion_depth: int, property_names: list):
+        empty_children = dbus.Array([], signature="v")
+        menu_items = self._build_menu_items()
+
+        if int(parent_id) != 0:
+            items_by_id = dict(menu_items)
+            props = items_by_id.get(int(parent_id), dbus.Dictionary({}, signature="sv"))
+            return (dbus.UInt32(self.revision), (dbus.Int32(parent_id), props, empty_children))
+
+        children = [
+            (dbus.Int32(item_id), props, empty_children)
+            for item_id, props in menu_items
+        ]
+        root_props = dbus.Dictionary(
+            {"children-display": dbus.String("submenu", variant_level=1)},
+            signature="sv",
         )
+        root = (dbus.Int32(0), root_props, dbus.Array(children, signature="(ia{sv}av)"))
         return (dbus.UInt32(self.revision), root)
 
     @dbus.service.method("com.canonical.dbusmenu", in_signature="aias", out_signature="a(ia{sv})")
     def GetGroupProperties(self, ids: list, property_names: list):
-        return []
+        items_by_id = dict(self._build_menu_items())
+        wanted_props = set(str(p) for p in property_names) if property_names else None
+        result = []
+        for raw_id in ids:
+            item_id = int(raw_id)
+            props = items_by_id.get(item_id)
+            if props is None:
+                continue
+            if wanted_props is not None:
+                filtered = dbus.Dictionary(
+                    {k: v for k, v in props.items() if str(k) in wanted_props},
+                    signature="sv",
+                )
+            else:
+                filtered = props
+            result.append((dbus.Int32(item_id), filtered))
+        return dbus.Array(result, signature="(ia{sv})")
 
     @dbus.service.method("com.canonical.dbusmenu", in_signature="is", out_signature="v")
     def GetProperty(self, id: int, name: str):
-        return ""
+        items_by_id = dict(self._build_menu_items())
+        props = items_by_id.get(int(id))
+        if props and str(name) in props:
+            return props[str(name)]
+        return dbus.String("")
+
+    @dbus.service.method("com.canonical.dbusmenu", in_signature="i", out_signature="b")
+    def AboutToShow(self, id: int):
+        return dbus.Boolean(False)
 
     @dbus.service.method("com.canonical.dbusmenu", in_signature="isvu", out_signature="")
     def Event(self, id: int, event_id: str, data: str, timestamp: int):
