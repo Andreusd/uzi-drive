@@ -378,6 +378,10 @@ class DBusMenu(dbus.service.Object):
 class UziDriveTrayApp:
     """Controller for the UziDrive multi-drive system tray indicator."""
 
+    POLL_ACTIVE_SEC = 2
+    POLL_MOUNTED_SEC = 5
+    POLL_IDLE_SEC = 15
+
     def __init__(self):
         self.app_cfg: AppConfig = load_app_config()
         self.last_statuses: dict[str, DriveStatus] = {}
@@ -385,6 +389,10 @@ class UziDriveTrayApp:
         self._worker_locks: dict[str, threading.Lock] = {}
         self._locks_guard = threading.Lock()
         self._last_signature: Optional[tuple] = None
+        self._cfg_mtime: Optional[float] = self._read_cfg_mtime()
+        self._poll_source_id: Optional[int] = None
+        self._current_poll_interval: int = 0
+        self._udisks_wake_pending: bool = False
 
         self._refresh_keyring_cache()
 
@@ -402,8 +410,73 @@ class UziDriveTrayApp:
 
         self.register_tray()
         self._watch_notifier_host()
+        self._watch_udisks_events()
         self.refresh_state(force_menu=True)
-        GLib.timeout_add_seconds(2, self.periodic_check)
+
+    def _read_cfg_mtime(self) -> Optional[float]:
+        try:
+            return CONFIG_PATH.stat().st_mtime
+        except OSError:
+            return None
+
+    def _reload_config_if_changed(self) -> None:
+        mtime = self._read_cfg_mtime()
+        if mtime != self._cfg_mtime:
+            self._cfg_mtime = mtime
+            new_cfg = load_app_config()
+            old_ids = [d.id for d in self.app_cfg.drives]
+            new_ids = [d.id for d in new_cfg.drives]
+            self.app_cfg = new_cfg
+            if old_ids != new_ids:
+                self._refresh_keyring_cache()
+
+    def _desired_poll_interval(self, statuses: list[DriveStatus]) -> int:
+        if any(
+            s.operation or s.state in (DriveState.LOCKED, DriveState.UNLOCKED, DriveState.STALE)
+            for s in statuses
+        ):
+            return self.POLL_ACTIVE_SEC
+        if any(s.state == DriveState.MOUNTED for s in statuses):
+            return self.POLL_MOUNTED_SEC
+        return self.POLL_IDLE_SEC
+
+    def _update_poll_schedule(self, statuses: list[DriveStatus]) -> None:
+        desired = self._desired_poll_interval(statuses)
+        if desired == self._current_poll_interval and self._poll_source_id is not None:
+            return
+        if self._poll_source_id is not None:
+            GLib.source_remove(self._poll_source_id)
+        self._current_poll_interval = desired
+        self._poll_source_id = GLib.timeout_add_seconds(desired, self.periodic_check)
+        logger.debug("UziDrive tray poll interval set to %ds", desired)
+
+    def _watch_udisks_events(self) -> None:
+        """Wake tray promptly on USB block device add/remove/unlock/mount events."""
+        try:
+            sys_bus = dbus.SystemBus()
+            for sig_name in ("InterfacesAdded", "InterfacesRemoved"):
+                sys_bus.add_signal_receiver(
+                    self._on_udisks_changed,
+                    signal_name=sig_name,
+                    dbus_interface="org.freedesktop.DBus.ObjectManager",
+                    bus_name="org.freedesktop.UDisks2",
+                    path="/org/freedesktop/UDisks2",
+                )
+        except Exception as exc:
+            logger.debug("Could not attach UDisks2 signal watcher: %s", exc)
+
+    def _on_udisks_changed(self, *args) -> None:
+        if not self._udisks_wake_pending:
+            self._udisks_wake_pending = True
+            GLib.timeout_add(400, self._handle_udisks_wake)
+
+    def _handle_udisks_wake(self) -> bool:
+        self._udisks_wake_pending = False
+        try:
+            self.refresh_state()
+        except Exception as exc:
+            logger.warning("UDisks2 wake refresh error: %s", exc)
+        return False
 
     def _refresh_keyring_cache(self) -> None:
         for drv in self.app_cfg.drives:
@@ -479,12 +552,7 @@ class UziDriveTrayApp:
         return "uzidrive-off", f"UziDrive: All {len(statuses)} drives OFF"
 
     def refresh_state(self, force_menu: bool = False):
-        new_cfg = load_app_config()
-        old_ids = [d.id for d in self.app_cfg.drives]
-        new_ids = [d.id for d in new_cfg.drives]
-        self.app_cfg = new_cfg
-        if old_ids != new_ids:
-            self._refresh_keyring_cache()
+        self._reload_config_if_changed()
 
         statuses: list[DriveStatus] = []
         sig_parts = []
@@ -515,6 +583,8 @@ class UziDriveTrayApp:
         if force_menu or sig != self._last_signature:
             self._last_signature = sig
             self.menu.notify_update()
+
+        self._update_poll_schedule(statuses)
 
     def periodic_check(self) -> bool:
         try:
@@ -619,6 +689,19 @@ def open_config_file():
         subprocess.Popen(["xdg-open", str(CONFIG_PATH)])
 
 
+_ACTIVE_TRAY_APP: Optional[UziDriveTrayApp] = None
+
+
+def notify_tray_refresh() -> None:
+    """Thread-safe wake signal so Web API actions immediately refresh the GNOME tray."""
+    app = _ACTIVE_TRAY_APP
+    if app is not None:
+        try:
+            GLib.idle_add(app.refresh_state, True)
+        except Exception:
+            pass
+
+
 def start_tray_in_background() -> Optional[UziDriveTrayApp]:
     """Start the native system tray indicator in a daemon thread (used by uzidrive.server)."""
     if not os.environ.get("DBUS_SESSION_BUS_ADDRESS"):
@@ -636,11 +719,15 @@ def start_tray_in_background() -> Optional[UziDriveTrayApp]:
             logger.warning("Could not auto-generate icons: %s", exc)
 
     def _run():
+        global _ACTIVE_TRAY_APP
         try:
             app = UziDriveTrayApp()
+            _ACTIVE_TRAY_APP = app
             app.run()
         except Exception as exc:
             logger.warning("System tray stopped: %s", exc)
+        finally:
+            _ACTIVE_TRAY_APP = None
 
     thread = threading.Thread(target=_run, name="UziDriveTray", daemon=True)
     thread.start()

@@ -82,6 +82,15 @@ def _resolve_or_404(drive_id: str) -> tuple[AppConfig, DriveConfig]:
         raise HTTPException(status_code=404, detail=str(exc)) from exc
 
 
+def _notify_tray() -> None:
+    try:
+        from .tray import notify_tray_refresh
+
+        notify_tray_refresh()
+    except Exception:
+        pass
+
+
 def _handle_file_error(exc: FileAccessError) -> HTTPException:
     return HTTPException(status_code=exc.status_code, detail=exc.detail)
 
@@ -158,6 +167,7 @@ def create_app(enable_tray: bool = False) -> FastAPI:
         if wait:
             with lock:
                 res = power_on(drv, auto_unlock=True, prompt_gui=False)
+                _notify_tray()
                 return res.to_dict()
 
         if not lock.acquire(blocking=False):
@@ -171,11 +181,13 @@ def create_app(enable_tray: bool = False) -> FastAPI:
 
         def _worker():
             try:
+                _notify_tray()
                 power_on(drv, auto_unlock=True, prompt_gui=False)
             except Exception:
                 logger.exception("Web power_on failed for %s", drv.id)
             finally:
                 lock.release()
+                _notify_tray()
 
         threading.Thread(target=_worker, name=f"WebOn-{drv.id}", daemon=True).start()
         return {
@@ -194,6 +206,7 @@ def create_app(enable_tray: bool = False) -> FastAPI:
         if wait or no_wait:
             with lock:
                 res = power_off(drv, wait_if_busy=not no_wait)
+                _notify_tray()
                 return res.to_dict()
 
         if not lock.acquire(blocking=False):
@@ -207,11 +220,13 @@ def create_app(enable_tray: bool = False) -> FastAPI:
 
         def _worker():
             try:
+                _notify_tray()
                 power_off(drv, wait_if_busy=True)
             except Exception:
                 logger.exception("Web power_off failed for %s", drv.id)
             finally:
                 lock.release()
+                _notify_tray()
 
         threading.Thread(target=_worker, name=f"WebOff-{drv.id}", daemon=True).start()
         return {
@@ -226,6 +241,7 @@ def create_app(enable_tray: bool = False) -> FastAPI:
     def api_drive_cancel(drive_id: str):
         _, drv = _resolve_or_404(drive_id)
         request_cancel(drv.id)
+        _notify_tray()
         return {
             "ok": True,
             "code": "cancel_requested",
