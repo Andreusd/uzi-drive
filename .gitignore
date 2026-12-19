@@ -1,8 +1,7 @@
-__pycache__/
-*.py[cod]
-.pytest_cache/
-.coverage
+/target/
 *.log
 .venv/
+__pycache__/
+*.py[cod]
 client/node_modules/
 client/dist/

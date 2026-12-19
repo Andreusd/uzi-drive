@@ -6,11 +6,12 @@ Wants=network-online.target
 [Service]
 Type=simple
 WorkingDirectory=%h/Documents/Projects/UziDrive
-ExecStart=%h/Documents/Projects/UziDrive/.venv/bin/python -m uzidrive.server
+ExecStart=%h/.local/bin/uzidrive serve
 Restart=always
 RestartSec=5
-Environment=PYTHONUNBUFFERED=1
 Environment=UZIDRIVE_ENABLE_TRAY=1
+Environment=UZIDRIVE_PROJECT_ROOT=%h/Documents/Projects/UziDrive
+Environment=RUST_LOG=info
 Environment=PATH=%h/.local/bin:/usr/local/bin:/usr/bin:/bin
 
 [Install]

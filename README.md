@@ -13,11 +13,11 @@ Built to extend external HDD lifespan by keeping drives safely spun down with th
 - **One-Click Power-On (`uzidrive on <drive>`):**
   - Re-enables the drive's USB ports, wakes the autosuspended USB root hub, waits for enumeration, auto-unlocks BitLocker using **GNOME Keyring** over D-Bus (never exposes the password on `argv` or disk), and mounts the filesystem.
 - **Web Dashboard & LAN File Explorer (`http://<LAN_IP>:8001`):**
-  - FastAPI + React/Vite/Tailwind v4 dark-mode interface matching `UziLibrary`.
+  - Native Rust (`axum` + `tokio`) backend + React/Vite/Tailwind v4 dark-mode interface matching `UziLibrary`.
   - Live drive cards with storage usage bars, busy-app warnings, **Turn ON**, **Power OFF**, and **Cancel Power-Off** buttons.
   - Full read/write path-jailed File Explorer: browse, recursive search, sort, list/grid toggle, inline media preview (HTML5 video/audio with HTTP Range seek, images, PDF, text), streaming drag-and-drop uploads, single-file & folder-ZIP downloads, new folder, rename, and delete.
 - **Native System Tray (`uzidrive.service`):**
-  - Runs unified alongside the Web UI in a single process (~50 MB RAM), with **🌐 Open UziDrive Web** right in the tray menu.
+  - Pure-Rust D-Bus (`zbus`) StatusNotifierItem + DBusMenu running unified alongside the Web UI in a single native binary (~5–10 MB RAM, zero Python/GLib/venv dependencies), with **🌐 Open UziDrive Web** right in the tray menu.
   - Zero disk I/O during status polling (never wakes sleeping drives).
   - Visual states: OFF (muted), ON & Mounted (green), Locked (amber), Waiting/Transitioning (blue), Stale/Error (red).
 
