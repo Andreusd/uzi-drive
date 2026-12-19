@@ -1,7 +1,56 @@
 import type { DirectoryListing, DriveStatus, SearchListing, ServerInfo } from './types';
 
+const TOKEN_STORAGE_KEY = 'uzidrive_token';
+
+export class UnauthorizedError extends Error {
+  constructor(message = 'Authentication required') {
+    super(message);
+    this.name = 'UnauthorizedError';
+  }
+}
+
+export function getStoredToken(): string | null {
+  try {
+    return localStorage.getItem(TOKEN_STORAGE_KEY);
+  } catch {
+    return null;
+  }
+}
+
+export function setStoredToken(token: string | null): void {
+  try {
+    if (token) localStorage.setItem(TOKEN_STORAGE_KEY, token);
+    else localStorage.removeItem(TOKEN_STORAGE_KEY);
+  } catch {
+    // ignore storage errors in private mode
+  }
+}
+
+function authHeaders(extra?: HeadersInit): Headers {
+  const headers = new Headers(extra);
+  const tok = getStoredToken();
+  if (tok && !headers.has('Authorization')) {
+    headers.set('Authorization', `Bearer ${tok}`);
+  }
+  return headers;
+}
+
 async function apiFetch<T>(url: string, init?: RequestInit): Promise<T> {
-  const res = await fetch(url, init);
+  const res = await fetch(url, {
+    ...init,
+    credentials: 'same-origin',
+    headers: authHeaders(init?.headers),
+  });
+  if (res.status === 401) {
+    let detail = 'Authentication required';
+    try {
+      const data = await res.json();
+      if (data?.detail) detail = String(data.detail);
+    } catch {
+      // ignore
+    }
+    throw new UnauthorizedError(detail);
+  }
   if (!res.ok) {
     let detail = `HTTP ${res.status}`;
     try {
@@ -14,6 +63,31 @@ async function apiFetch<T>(url: string, init?: RequestInit): Promise<T> {
     throw new Error(detail);
   }
   return res.json() as Promise<T>;
+}
+
+export async function pairWithPin(
+  pin: string
+): Promise<{ ok: boolean; token?: string; detail?: string; retry_after_secs?: number }> {
+  const res = await fetch('/api/pair', {
+    method: 'POST',
+    credentials: 'same-origin',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ pin: pin.trim() }),
+  });
+  const data = await res.json().catch(() => ({ ok: false, detail: `HTTP ${res.status}` }));
+  if (res.ok && data?.ok && data?.token) {
+    setStoredToken(String(data.token));
+  }
+  return data;
+}
+
+export async function logoutSession(): Promise<void> {
+  setStoredToken(null);
+  try {
+    await fetch('/api/logout', { method: 'POST', credentials: 'same-origin' });
+  } catch {
+    // ignore
+  }
 }
 
 export function fetchServerInfo(): Promise<ServerInfo> {
@@ -118,6 +192,11 @@ export function uploadFiles(
 
     const xhr = new XMLHttpRequest();
     xhr.open('POST', `/api/drives/${encodeURIComponent(driveId)}/upload`);
+    xhr.withCredentials = true;
+    const tok = getStoredToken();
+    if (tok) {
+      xhr.setRequestHeader('Authorization', `Bearer ${tok}`);
+    }
 
     xhr.upload.onprogress = (evt) => {
       if (evt.lengthComputable && onProgress) {

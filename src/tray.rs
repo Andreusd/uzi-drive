@@ -1,5 +1,6 @@
 //! Native Linux system tray indicator (StatusNotifierItem + DBusMenu) in pure Rust via `zbus`.
 
+use crate::auth::AuthManager;
 use crate::config::{AppConfig, DriveConfig, config_path, load_app_config, project_root};
 use crate::controller::{
     DriveState, DriveStatus, get_status, power_off, power_on, request_cancel, send_notification,
@@ -25,6 +26,8 @@ const POLL_IDLE_SEC: u64 = 15;
 const ID_APP_HEADER: i32 = 10;
 const ID_SEP_FOOTER: i32 = 9000;
 const ID_UTIL_WEB: i32 = 9005;
+const ID_UTIL_PIN: i32 = 9006;
+const ID_UTIL_RESET_PIN: i32 = 9007;
 const ID_UTIL_LOGS: i32 = 9010;
 const ID_UTIL_CFG: i32 = 9011;
 const ID_UTIL_RESTART: i32 = 9012;
@@ -51,6 +54,7 @@ enum TrayAction {
     OpenMountpoint(String),
     SavePassword(DriveConfig),
     OpenWebUi,
+    ResetPin,
     OpenLogs,
     OpenConfig,
     RestartService,
@@ -71,13 +75,22 @@ struct TrayShared {
     icon_name: String,
     title: String,
     icons_dir: String,
+    tls_enabled: bool,
+    require_pin: bool,
+    current_pin: String,
     revision: u32,
     menu_items: Vec<MenuItemSpec>,
     callbacks: HashMap<i32, TrayAction>,
 }
 
 impl TrayShared {
-    fn new(app_cfg: AppConfig, icons_dir: String) -> Self {
+    fn new(
+        app_cfg: AppConfig,
+        icons_dir: String,
+        tls_enabled: bool,
+        require_pin: bool,
+        current_pin: String,
+    ) -> Self {
         let mut s = Self {
             app_cfg,
             last_statuses: HashMap::new(),
@@ -85,6 +98,9 @@ impl TrayShared {
             icon_name: "uzidrive-off".to_string(),
             title: "UziDrive: Checking...".to_string(),
             icons_dir,
+            tls_enabled,
+            require_pin,
+            current_pin,
             revision: 1,
             menu_items: Vec::new(),
             callbacks: HashMap::new(),
@@ -279,6 +295,22 @@ impl TrayShared {
             true,
             Some(TrayAction::OpenWebUi),
         );
+        if self.require_pin && !self.current_pin.is_empty() {
+            add(
+                ID_UTIL_PIN,
+                false,
+                format!("🔑 Pairing PIN: {}", self.current_pin),
+                false,
+                None,
+            );
+            add(
+                ID_UTIL_RESET_PIN,
+                false,
+                "♻️ Reset Pairing PIN".to_string(),
+                true,
+                Some(TrayAction::ResetPin),
+            );
+        }
         add(
             ID_UTIL_LOGS,
             false,
@@ -609,17 +641,20 @@ fn desired_poll_interval(statuses: &[DriveStatus]) -> Duration {
     Duration::from_secs(POLL_IDLE_SEC)
 }
 
-type StateSignature = Vec<(
+type StateSignature = (
     String,
-    String,
-    DriveState,
-    String,
-    Option<i64>,
-    Vec<(u32, String)>,
-    Option<String>,
-    Option<String>,
-    bool,
-)>;
+    Vec<(
+        String,
+        String,
+        DriveState,
+        String,
+        Option<i64>,
+        Vec<(u32, String)>,
+        Option<String>,
+        Option<String>,
+        bool,
+    )>,
+);
 
 async fn register_tray(conn: &Connection) {
     for watcher in [
@@ -703,6 +738,7 @@ fn open_url_or_path(target: &str) {
 async fn refresh_tray_state(
     conn: &Connection,
     shared: &Arc<StdMutex<TrayShared>>,
+    auth: &Option<Arc<AuthManager>>,
     cfg_mtime: &mut Option<SystemTime>,
     last_sig: &mut Option<StateSignature>,
     force_menu: bool,
@@ -724,9 +760,16 @@ async fn refresh_tray_state(
         }
     }
 
+    let current_pin = if let Some(a) = auth {
+        a.reload_if_changed();
+        a.pin()
+    } else {
+        String::new()
+    };
+
     let drives: Vec<DriveConfig> = shared.lock().unwrap().app_cfg.drives.clone();
     let mut statuses = Vec::with_capacity(drives.len());
-    let mut sig: StateSignature = Vec::with_capacity(drives.len());
+    let mut drive_sigs = Vec::with_capacity(drives.len());
 
     for drv in &drives {
         let missing_kr = !shared.lock().unwrap().keyring_saved.contains_key(&drv.id);
@@ -743,7 +786,7 @@ async fn refresh_tray_state(
             .copied()
             .unwrap_or(false);
 
-        sig.push((
+        drive_sigs.push((
             drv.id.clone(),
             drv.name.clone(),
             st.state,
@@ -760,11 +803,13 @@ async fn refresh_tray_state(
         statuses.push(st);
     }
 
+    let sig: StateSignature = (current_pin.clone(), drive_sigs);
     let (new_icon, new_title) = pick_aggregate_icon_and_title(&statuses);
     let poll_interval = desired_poll_interval(&statuses);
 
     let (icon_changed, title_changed, menu_changed, new_rev) = {
         let mut guard = shared.lock().unwrap();
+        guard.current_pin = current_pin;
         for st in &statuses {
             guard.last_statuses.insert(st.drive_id.clone(), st.clone());
         }
@@ -812,7 +857,12 @@ async fn refresh_tray_state(
     poll_interval
 }
 
-pub async fn run_tray_loop(external_notify: Option<Arc<Notify>>) -> Result<(), String> {
+pub async fn run_tray_loop(
+    external_notify: Option<Arc<Notify>>,
+    auth: Option<Arc<AuthManager>>,
+    tls_enabled: bool,
+    require_pin: bool,
+) -> Result<(), String> {
     let conn = Connection::session()
         .await
         .map_err(|e| format!("Could not connect to D-Bus session bus: {e}"))?;
@@ -822,7 +872,14 @@ pub async fn run_tray_loop(external_notify: Option<Arc<Notify>>) -> Result<(), S
         .to_string_lossy()
         .into_owned();
     let app_cfg = load_app_config();
-    let shared = Arc::new(StdMutex::new(TrayShared::new(app_cfg, icons_dir)));
+    let initial_pin = auth.as_ref().map(|a| a.pin()).unwrap_or_default();
+    let shared = Arc::new(StdMutex::new(TrayShared::new(
+        app_cfg,
+        icons_dir,
+        tls_enabled,
+        require_pin,
+        initial_pin,
+    )));
     let (action_tx, mut action_rx) = mpsc::unbounded_channel::<TrayAction>();
     let wake_notify = external_notify.unwrap_or_else(|| Arc::new(Notify::new()));
 
@@ -855,7 +912,7 @@ pub async fn run_tray_loop(external_notify: Option<Arc<Notify>>) -> Result<(), S
     let mut cfg_mtime = read_cfg_mtime();
     let mut last_sig: Option<StateSignature> = None;
     let mut poll_interval =
-        refresh_tray_state(&conn, &shared, &mut cfg_mtime, &mut last_sig, true).await;
+        refresh_tray_state(&conn, &shared, &auth, &mut cfg_mtime, &mut last_sig, true).await;
 
     // Watch StatusNotifierWatcher restarts (e.g., GNOME Shell startup / unlock)
     let watcher_conn = conn.clone();
@@ -914,6 +971,7 @@ pub async fn run_tray_loop(external_notify: Option<Arc<Notify>>) -> Result<(), S
         Arc::new(StdMutex::new(HashMap::new()));
     let action_shared = shared.clone();
     let action_wake = wake_notify.clone();
+    let action_auth = auth.clone();
     tokio::spawn(async move {
         while let Some(action) = action_rx.recv().await {
             match action {
@@ -1020,8 +1078,41 @@ pub async fn run_tray_loop(external_notify: Option<Arc<Notify>>) -> Result<(), S
                     });
                 }
                 TrayAction::OpenWebUi => {
-                    let port = action_shared.lock().unwrap().app_cfg.web_port;
-                    open_url_or_path(&format!("http://127.0.0.1:{port}"));
+                    let (port, tls) = {
+                        let g = action_shared.lock().unwrap();
+                        (g.app_cfg.web_port, g.tls_enabled)
+                    };
+                    let scheme = if tls { "https" } else { "http" };
+                    open_url_or_path(&format!("{scheme}://127.0.0.1:{port}"));
+                }
+                TrayAction::ResetPin => {
+                    if let Some(ref a) = action_auth {
+                        match a.rotate() {
+                            Ok(new_pin) => {
+                                info!("Pairing PIN rotated via tray: {}", new_pin);
+                                let first_drv = action_shared
+                                    .lock()
+                                    .unwrap()
+                                    .app_cfg
+                                    .drives
+                                    .first()
+                                    .cloned();
+                                if let Some(drv) = first_drv {
+                                    send_notification(
+                                        &drv,
+                                        "UziDrive PIN Rotated",
+                                        &format!(
+                                            "New pairing PIN: {new_pin}. Previous sessions revoked."
+                                        ),
+                                        "normal",
+                                        "dialog-password",
+                                    );
+                                }
+                                action_wake.notify_one();
+                            }
+                            Err(e) => warn!("Failed to rotate PIN: {}", e),
+                        }
+                    }
                 }
                 TrayAction::OpenLogs => open_terminal_logs(),
                 TrayAction::OpenConfig => {
@@ -1048,10 +1139,10 @@ pub async fn run_tray_loop(external_notify: Option<Arc<Notify>>) -> Result<(), S
     loop {
         tokio::select! {
             _ = tokio::time::sleep(poll_interval) => {
-                poll_interval = refresh_tray_state(&conn, &shared, &mut cfg_mtime, &mut last_sig, false).await;
+                poll_interval = refresh_tray_state(&conn, &shared, &auth, &mut cfg_mtime, &mut last_sig, false).await;
             }
             _ = wake_notify.notified() => {
-                poll_interval = refresh_tray_state(&conn, &shared, &mut cfg_mtime, &mut last_sig, true).await;
+                poll_interval = refresh_tray_state(&conn, &shared, &auth, &mut cfg_mtime, &mut last_sig, true).await;
             }
         }
     }
@@ -1079,7 +1170,7 @@ mod tests {
             ],
             ..Default::default()
         };
-        let mut shared = TrayShared::new(cfg, "/tmp".into());
+        let mut shared = TrayShared::new(cfg, "/tmp".into(), true, true, "123456".into());
         shared.last_statuses.insert(
             "d1".into(),
             DriveStatus {

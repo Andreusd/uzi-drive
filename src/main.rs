@@ -1,13 +1,16 @@
 //! UziDrive — Programmatic multi-drive USB power, BitLocker auto-unlock, Web File Explorer,
 //! and native D-Bus system tray control (Rust).
 
+mod auth;
 mod config;
 mod controller;
 mod files;
 mod keyring;
 mod server;
+mod tls;
 mod tray;
 
+use auth::AuthManager;
 use clap::{Parser, Subcommand};
 use config::{AppConfig, DriveConfig, config_path, load_app_config, resolve_drive};
 use controller::{
@@ -114,6 +117,12 @@ enum Commands {
     /// Print path to config.json
     ConfigPath,
 
+    /// Show current Web UI pairing PIN and HTTPS LAN URL
+    Pin,
+
+    /// Rotate pairing PIN and revoke all paired browsers/devices
+    ResetPin,
+
     /// Launch the system tray indicator in foreground
     Tray,
 
@@ -128,6 +137,12 @@ enum Commands {
         /// Run web server without system tray
         #[arg(long)]
         no_tray: bool,
+        /// Disable HTTPS/TLS (override config)
+        #[arg(long)]
+        no_tls: bool,
+        /// Disable PIN authentication (override config)
+        #[arg(long)]
+        no_pin: bool,
     },
 }
 
@@ -247,6 +262,68 @@ async fn main() -> ExitCode {
     match cli.command {
         Commands::ConfigPath => {
             println!("{}", config_path().display());
+            ExitCode::SUCCESS
+        }
+
+        Commands::Pin => {
+            let auth = match AuthManager::load_or_create() {
+                Ok(a) => a,
+                Err(e) => {
+                    eprintln!("{e}");
+                    return ExitCode::from(1);
+                }
+            };
+            let scheme = if app_cfg.tls { "https" } else { "http" };
+            let ip = server::get_lan_ip();
+            let url = format!("{scheme}://{ip}:{}", app_cfg.web_port);
+            let pin = auth.pin();
+            if as_json {
+                println!(
+                    "{}",
+                    serde_json::to_string_pretty(&json!({
+                        "url": url,
+                        "pin": pin,
+                        "tls": app_cfg.tls,
+                        "require_pin": app_cfg.require_pin,
+                    }))
+                    .unwrap_or_default()
+                );
+            } else {
+                println!("URL: {url}");
+                println!("PIN: {pin}");
+            }
+            ExitCode::SUCCESS
+        }
+
+        Commands::ResetPin => {
+            let auth = match AuthManager::load_or_create() {
+                Ok(a) => a,
+                Err(e) => {
+                    eprintln!("{e}");
+                    return ExitCode::from(1);
+                }
+            };
+            let new_pin = match auth.rotate() {
+                Ok(p) => p,
+                Err(e) => {
+                    eprintln!("{e}");
+                    return ExitCode::from(1);
+                }
+            };
+            if as_json {
+                println!(
+                    "{}",
+                    serde_json::to_string_pretty(&json!({
+                        "ok": true,
+                        "pin": new_pin,
+                        "message": "New pairing PIN generated. All previously paired devices have been revoked.",
+                    }))
+                    .unwrap_or_default()
+                );
+            } else {
+                println!("New pairing PIN: {new_pin}");
+                println!("All previously paired devices have been revoked.");
+            }
             ExitCode::SUCCESS
         }
 
@@ -467,7 +544,9 @@ async fn main() -> ExitCode {
 
         Commands::Tray => {
             init_logging();
-            if let Err(e) = tray::run_tray_loop(None).await {
+            let auth = AuthManager::load_or_create().ok().map(std::sync::Arc::new);
+            if let Err(e) = tray::run_tray_loop(None, auth, app_cfg.tls, app_cfg.require_pin).await
+            {
                 eprintln!("Tray error: {e}");
                 return ExitCode::from(1);
             }
@@ -478,13 +557,15 @@ async fn main() -> ExitCode {
             host,
             port,
             no_tray,
+            no_tls,
+            no_pin,
         } => {
             init_logging();
             let env_tray = std::env::var("UZIDRIVE_ENABLE_TRAY")
                 .map(|v| v != "0")
                 .unwrap_or(true);
             let enable_tray = !no_tray && env_tray;
-            if let Err(e) = server::run_server(host, port, enable_tray).await {
+            if let Err(e) = server::run_server(host, port, enable_tray, no_tls, no_pin).await {
                 eprintln!("Server error: {e}");
                 return ExitCode::from(1);
             }

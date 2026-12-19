@@ -1,14 +1,18 @@
 import { useCallback, useEffect, useState } from 'react';
-import { Check, Copy, HardDrive, Loader2, RefreshCw, Wifi } from 'lucide-react';
+import { Check, Copy, HardDrive, Loader2, Lock, LogOut, RefreshCw, Wifi } from 'lucide-react';
 import {
+  UnauthorizedError,
   cancelDriveOp,
   fetchDrives,
   fetchServerInfo,
+  logoutSession,
   powerOffDrive,
   powerOnDrive,
+  setStoredToken,
 } from './api';
 import DriveCards from './components/DriveCards';
 import FileExplorer from './components/FileExplorer';
+import PinGate from './components/PinGate';
 import type { DriveStatus, ServerInfo } from './types';
 
 interface Toast {
@@ -19,6 +23,8 @@ interface Toast {
 
 export default function App() {
   const [info, setInfo] = useState<ServerInfo | null>(null);
+  const [authChecked, setAuthChecked] = useState(false);
+  const [authenticated, setAuthenticated] = useState(false);
   const [drives, setDrives] = useState<DriveStatus[]>([]);
   const [selectedDriveId, setSelectedDriveId] = useState<string | null>(null);
   const [loading, setLoading] = useState(true);
@@ -34,7 +40,30 @@ export default function App() {
     }, 4000);
   }, []);
 
+  const handleAuthFailure = useCallback(() => {
+    setStoredToken(null);
+    setAuthenticated(false);
+    setDrives([]);
+  }, []);
+
+  const checkInfo = useCallback(async () => {
+    try {
+      const serverInfo = await fetchServerInfo();
+      setInfo(serverInfo);
+      const isAuthed = !serverInfo.require_pin || Boolean(serverInfo.authenticated);
+      setAuthenticated(isAuthed);
+      if (!isAuthed) {
+        setLoading(false);
+      }
+    } catch {
+      // keep waiting on transient error
+    } finally {
+      setAuthChecked(true);
+    }
+  }, []);
+
   const refreshDrives = useCallback(async () => {
+    if (!authenticated) return;
     try {
       const data = await fetchDrives();
       setDrives(data.drives);
@@ -43,19 +72,28 @@ export default function App() {
         const mounted = data.drives.find((d) => d.state === 'mounted');
         return mounted?.drive_id || data.drives[0]?.drive_id || null;
       });
-    } catch {
-      // keep existing state on transient poll blip
+    } catch (err) {
+      if (err instanceof UnauthorizedError) {
+        handleAuthFailure();
+      }
     } finally {
       setLoading(false);
     }
-  }, []);
+  }, [authenticated, handleAuthFailure]);
 
   useEffect(() => {
-    fetchServerInfo().then(setInfo).catch(() => {});
-    refreshDrives();
-    const timer = setInterval(refreshDrives, 2000);
+    void checkInfo();
+  }, [checkInfo]);
+
+  useEffect(() => {
+    if (!authenticated) return;
+    setLoading(true);
+    void refreshDrives();
+    const timer = setInterval(() => {
+      void refreshDrives();
+    }, 2000);
     return () => clearInterval(timer);
-  }, [refreshDrives]);
+  }, [authenticated, refreshDrives]);
 
   const handlePowerOn = async (drive: DriveStatus) => {
     setPendingActions((p) => ({ ...p, [drive.drive_id]: true }));
@@ -65,6 +103,10 @@ export default function App() {
       setSelectedDriveId(drive.drive_id);
       await refreshDrives();
     } catch (err) {
+      if (err instanceof UnauthorizedError) {
+        handleAuthFailure();
+        return;
+      }
       pushToast(err instanceof Error ? err.message : 'Failed to turn on drive', 'error');
     } finally {
       setTimeout(() => {
@@ -80,6 +122,10 @@ export default function App() {
       pushToast(res.message, 'info');
       await refreshDrives();
     } catch (err) {
+      if (err instanceof UnauthorizedError) {
+        handleAuthFailure();
+        return;
+      }
       pushToast(err instanceof Error ? err.message : 'Failed to power off drive', 'error');
     } finally {
       setTimeout(() => {
@@ -94,8 +140,18 @@ export default function App() {
       pushToast(res.message, 'info');
       await refreshDrives();
     } catch (err) {
+      if (err instanceof UnauthorizedError) {
+        handleAuthFailure();
+        return;
+      }
       pushToast(err instanceof Error ? err.message : 'Cancel failed', 'error');
     }
+  };
+
+  const handleLogout = async () => {
+    await logoutSession();
+    setAuthenticated(false);
+    setDrives([]);
   };
 
   const copyLanUrl = () => {
@@ -105,6 +161,27 @@ export default function App() {
       setTimeout(() => setCopiedUrl(false), 1800);
     });
   };
+
+  if (!authChecked) {
+    return (
+      <div className="min-h-screen bg-neutral-950 text-neutral-400 flex items-center justify-center gap-2">
+        <Loader2 className="h-5 w-5 animate-spin text-amber-400" />
+        Connecting to UziDrive...
+      </div>
+    );
+  }
+
+  if (info?.require_pin && !authenticated) {
+    return (
+      <PinGate
+        info={info}
+        onPaired={() => {
+          setAuthenticated(true);
+          void checkInfo();
+        }}
+      />
+    );
+  }
 
   const selectedDrive = drives.find((d) => d.drive_id === selectedDriveId) || null;
   const mountedCount = drives.filter((d) => d.state === 'mounted').length;
@@ -138,7 +215,11 @@ export default function App() {
                 className="hidden sm:inline-flex items-center gap-2 rounded-xl bg-neutral-900 hover:bg-neutral-800 border border-neutral-800 px-3 py-1.5 text-xs text-neutral-300 font-mono transition-colors cursor-pointer"
                 title="Copy LAN address"
               >
-                <Wifi className="h-3.5 w-3.5 text-emerald-400" />
+                {info.tls ? (
+                  <Lock className="h-3.5 w-3.5 text-emerald-400" />
+                ) : (
+                  <Wifi className="h-3.5 w-3.5 text-emerald-400" />
+                )}
                 <span>{info.lan_url}</span>
                 {copiedUrl ? (
                   <Check className="h-3.5 w-3.5 text-emerald-400" />
@@ -149,13 +230,24 @@ export default function App() {
             )}
             <button
               type="button"
-              onClick={refreshDrives}
+              onClick={() => void refreshDrives()}
               className="inline-flex items-center gap-1.5 rounded-xl bg-neutral-900 hover:bg-neutral-800 border border-neutral-800 px-3 py-1.5 text-xs font-medium text-neutral-300 transition-colors cursor-pointer"
               title="Refresh drive status"
             >
               <RefreshCw className="h-3.5 w-3.5" />
               <span className="hidden sm:inline">Refresh</span>
             </button>
+            {info?.require_pin && (
+              <button
+                type="button"
+                onClick={() => void handleLogout()}
+                className="inline-flex items-center gap-1.5 rounded-xl bg-neutral-900 hover:bg-neutral-800 border border-neutral-800 px-3 py-1.5 text-xs font-medium text-neutral-400 hover:text-neutral-200 transition-colors cursor-pointer"
+                title="Lock session"
+              >
+                <LogOut className="h-3.5 w-3.5" />
+                <span className="hidden sm:inline">Lock</span>
+              </button>
+            )}
           </div>
         </div>
       </header>

@@ -39,6 +39,9 @@ export interface ServerInfo {
   lan_ip: string;
   port: number;
   lan_url: string;
+  tls?: boolean;
+  require_pin?: boolean;
+  authenticated?: boolean;
   drive_count: number;
 }
 

@@ -12,12 +12,13 @@ Built to extend external HDD lifespan by keeping drives safely spun down with th
   - Cleanly runs `sync` → unmount (supports both `/etc/fstab` `/mnt/*` mounts and UDisks2 `/run/media/*` mounts without Polkit prompts) → lock BitLocker → `udisksctl power-off` (SCSI head-park & platter spin-down) → disables both the USB 3.0 port and its USB 2.0 companion port.
 - **One-Click Power-On (`uzidrive on <drive>`):**
   - Re-enables the drive's USB ports, wakes the autosuspended USB root hub, waits for enumeration, auto-unlocks BitLocker using **GNOME Keyring** over D-Bus (never exposes the password on `argv` or disk), and mounts the filesystem.
-- **Web Dashboard & LAN File Explorer (`http://<LAN_IP>:8001`):**
-  - Native Rust (`axum` + `tokio`) backend + React/Vite/Tailwind v4 dark-mode interface matching `UziLibrary`.
+- **Web Dashboard & LAN File Explorer (`https://<LAN_IP>:8001`):**
+  - Native Rust (`axum` + `tokio` + `rustls`) backend with **HTTPS (TLS 1.3, self-signed ECDSA P-256)**, automatic `http://` → `https://` redirect on the same port, and **6-digit PIN authentication** (256-bit session token + `HttpOnly; Secure` cookie + brute-force rate limiting).
+  - React/Vite/Tailwind v4 dark-mode interface matching `UziLibrary`.
   - Live drive cards with storage usage bars, busy-app warnings, **Turn ON**, **Power OFF**, and **Cancel Power-Off** buttons.
   - Full read/write path-jailed File Explorer: browse, recursive search, sort, list/grid toggle, inline media preview (HTML5 video/audio with HTTP Range seek, images, PDF, text), streaming drag-and-drop uploads, single-file & folder-ZIP downloads, new folder, rename, and delete.
 - **Native System Tray (`uzidrive.service`):**
-  - Pure-Rust D-Bus (`zbus`) StatusNotifierItem + DBusMenu running unified alongside the Web UI in a single native binary (~5–10 MB RAM, zero Python/GLib/venv dependencies), with **🌐 Open UziDrive Web** right in the tray menu.
+  - Pure-Rust D-Bus (`zbus`) StatusNotifierItem + DBusMenu running unified alongside the Web UI in a single native binary (~10 MB RAM, zero Python/GLib/venv dependencies), with **🌐 Open UziDrive Web**, live **🔑 Pairing PIN**, and **♻️ Reset Pairing PIN** right in the tray menu.
   - Zero disk I/O during status polling (never wakes sleeping drives).
   - Visual states: OFF (muted), ON & Mounted (green), Locked (amber), Waiting/Transitioning (blue), Stale/Error (red).
 
@@ -48,6 +49,8 @@ uzidrive off --all              # Safely power OFF all drives
 uzidrive toggle <drive>         # Toggle a single drive ON/OFF
 uzidrive cancel [drive]         # Cancel an in-progress busy wait
 uzidrive set-password <drive>   # Save BitLocker password in GNOME Keyring
+uzidrive pin                    # Show Web UI HTTPS URL and 6-digit pairing PIN
+uzidrive reset-pin              # Rotate pairing PIN and revoke all paired sessions
 ```
 
 ## Configuration (`~/.config/uzidrive/config.json`)

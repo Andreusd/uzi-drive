@@ -1,36 +1,48 @@
-//! Axum web server + REST API + File Explorer + static SPA for UziDrive.
+//! Axum HTTPS/HTTP web server + PIN authentication + REST API + File Explorer + static SPA.
 
+use crate::auth::{AuthManager, COOKIE_NAME, PairResult, extract_request_token};
 use crate::config::{AppConfig, DriveConfig, VERSION, load_app_config, project_root, resolve_drive};
 use crate::controller::{get_status, power_off, power_on, request_cancel};
 use crate::files::{
     FileAccessError, build_entry, build_zip_tempfile, create_folder, delete_path, get_mounted_root,
     list_directory, rename_or_move, resolve_jailed_path, resolve_upload_destination, search_files,
 };
+use crate::tls::{detect_lan_ip, load_or_generate_tls_config, local_hostname};
 use axum::body::Body;
 use axum::extract::{DefaultBodyLimit, Multipart, Path as AxumPath, Query, Request, State};
-use axum::http::{HeaderValue, StatusCode, header};
+use axum::http::{HeaderMap, HeaderValue, StatusCode, Uri, header};
+use axum::middleware::{self, Next};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
 use axum::{Json, Router};
 use futures_util::Stream;
+use hyper_util::rt::{TokioExecutor, TokioIo};
+use hyper_util::server::conn::auto::Builder as AutoServerBuilder;
+use hyper_util::service::TowerToHyperService;
 use percent_encoding::{NON_ALPHANUMERIC, utf8_percent_encode};
 use serde::Deserialize;
 use serde_json::{Value, json};
 use std::collections::HashMap;
-use std::net::{SocketAddr, UdpSocket};
+use std::net::SocketAddr;
 use std::path::PathBuf;
 use std::pin::Pin;
 use std::sync::{Arc, Mutex as StdMutex};
 use std::task::{Context, Poll};
-use tokio::io::AsyncWriteExt;
+use std::time::Duration;
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::net::TcpStream;
 use tokio::sync::{Mutex as AsyncMutex, Notify};
+use tokio_rustls::TlsAcceptor;
 use tokio_util::io::ReaderStream;
 use tower_http::cors::{Any, CorsLayer};
 use tower_http::services::{ServeDir, ServeFile};
-use tracing::{error, info, warn};
+use tracing::{debug, error, info, warn};
 
 #[derive(Clone)]
 pub struct AppState {
+    pub auth: Arc<AuthManager>,
+    pub tls_enabled: bool,
+    pub require_pin: bool,
     pub tray_notify: Option<Arc<Notify>>,
     pub drive_locks: Arc<StdMutex<HashMap<String, Arc<AsyncMutex<()>>>>>,
     pub client_dist: PathBuf,
@@ -40,8 +52,16 @@ pub struct AppState {
 }
 
 impl AppState {
-    pub fn new(tray_notify: Option<Arc<Notify>>) -> Self {
+    pub fn new(
+        auth: Arc<AuthManager>,
+        tls_enabled: bool,
+        require_pin: bool,
+        tray_notify: Option<Arc<Notify>>,
+    ) -> Self {
         Self {
+            auth,
+            tls_enabled,
+            require_pin,
             tray_notify,
             drive_locks: Arc::new(StdMutex::new(HashMap::new())),
             client_dist: project_root().join("client").join("dist"),
@@ -76,11 +96,21 @@ impl AppState {
             notify.notify_one();
         }
     }
+
+    fn is_authenticated(&self, headers: &HeaderMap, query: Option<&str>) -> bool {
+        if !self.require_pin {
+            return true;
+        }
+        self.auth.reload_if_changed();
+        extract_request_token(headers, query)
+            .is_some_and(|tok| self.auth.verify_token(&tok))
+    }
 }
 
 pub struct ApiError {
     status: StatusCode,
     detail: String,
+    code: Option<&'static str>,
 }
 
 impl ApiError {
@@ -88,6 +118,19 @@ impl ApiError {
         Self {
             status,
             detail: detail.into(),
+            code: None,
+        }
+    }
+
+    pub fn with_code(
+        status: StatusCode,
+        code: &'static str,
+        detail: impl Into<String>,
+    ) -> Self {
+        Self {
+            status,
+            detail: detail.into(),
+            code: Some(code),
         }
     }
 }
@@ -98,38 +141,24 @@ impl From<FileAccessError> for ApiError {
         Self {
             status,
             detail: err.detail,
+            code: None,
         }
     }
 }
 
 impl IntoResponse for ApiError {
     fn into_response(self) -> Response {
-        (self.status, Json(json!({ "detail": self.detail }))).into_response()
+        let body = if let Some(code) = self.code {
+            json!({ "detail": self.detail, "code": code })
+        } else {
+            json!({ "detail": self.detail })
+        };
+        (self.status, Json(body)).into_response()
     }
 }
 
 pub fn get_lan_ip() -> String {
-    UdpSocket::bind("0.0.0.0:0")
-        .and_then(|sock| {
-            sock.connect("192.0.2.1:80")?;
-            sock.local_addr()
-        })
-        .map(|addr| addr.ip().to_string())
-        .unwrap_or_else(|_| "127.0.0.1".to_string())
-}
-
-fn get_hostname() -> String {
-    let mut buf = [0u8; 256];
-    let rc = unsafe { libc::gethostname(buf.as_mut_ptr() as *mut libc::c_char, buf.len()) };
-    if rc == 0 {
-        let len = buf.iter().position(|&b| b == 0).unwrap_or(buf.len());
-        if let Ok(s) = std::str::from_utf8(&buf[..len])
-            && !s.is_empty()
-        {
-            return s.to_string();
-        }
-    }
-    "localhost".to_string()
+    detect_lan_ip().unwrap_or_else(|| "127.0.0.1".to_string())
 }
 
 /// Streams a temporary file asynchronously and removes it on Drop (even if client disconnects).
@@ -153,6 +182,11 @@ impl Drop for TempFileCleanupStream {
 }
 
 // --- Query & Body Payloads ---
+
+#[derive(Deserialize)]
+struct PairPayload {
+    pin: String,
+}
 
 #[derive(Deserialize)]
 struct WaitQuery {
@@ -222,21 +256,96 @@ struct DeletePayload {
     path: String,
 }
 
-// --- Route Handlers ---
+// --- Auth Middleware & Endpoints ---
 
-async fn api_info(State(state): State<AppState>) -> Json<Value> {
+async fn require_auth_middleware(
+    State(state): State<AppState>,
+    req: Request,
+    next: Next,
+) -> Result<Response, ApiError> {
+    if !state.is_authenticated(req.headers(), req.uri().query()) {
+        return Err(ApiError::with_code(
+            StatusCode::UNAUTHORIZED,
+            "unauthorized",
+            "Authentication required. Enter your UziDrive PIN.",
+        ));
+    }
+    Ok(next.run(req).await)
+}
+
+async fn api_info(State(state): State<AppState>, headers: HeaderMap, uri: Uri) -> Json<Value> {
     let cfg = state.load_cfg();
     let ip = get_lan_ip();
+    let scheme = if state.tls_enabled { "https" } else { "http" };
+    let authenticated = state.is_authenticated(&headers, uri.query());
     Json(json!({
         "name": "UziDrive",
         "version": VERSION,
-        "hostname": get_hostname(),
+        "hostname": local_hostname(),
         "lan_ip": ip,
         "port": cfg.web_port,
-        "lan_url": format!("http://{}:{}", ip, cfg.web_port),
+        "lan_url": format!("{scheme}://{ip}:{}", cfg.web_port),
+        "tls": state.tls_enabled,
+        "require_pin": state.require_pin,
+        "authenticated": authenticated,
         "drive_count": cfg.drives.len(),
     }))
 }
+
+async fn api_pair(
+    State(state): State<AppState>,
+    Json(payload): Json<PairPayload>,
+) -> Response {
+    state.auth.reload_if_changed();
+    match state.auth.pair_with_pin(&payload.pin) {
+        PairResult::Ok(token) => {
+            let secure_flag = if state.tls_enabled { "; Secure" } else { "" };
+            let cookie = format!(
+                "{COOKIE_NAME}={token}; Path=/; HttpOnly; SameSite=Lax; Max-Age=31536000{secure_flag}"
+            );
+            let mut resp = (
+                StatusCode::OK,
+                Json(json!({ "ok": true, "token": token })),
+            )
+                .into_response();
+            if let Ok(val) = HeaderValue::from_str(&cookie) {
+                resp.headers_mut().insert(header::SET_COOKIE, val);
+            }
+            resp
+        }
+        PairResult::InvalidPin => (
+            StatusCode::UNAUTHORIZED,
+            Json(json!({
+                "ok": false,
+                "code": "invalid_pin",
+                "detail": "Invalid PIN. Check the UziDrive tray icon or run 'uzidrive pin'."
+            })),
+        )
+            .into_response(),
+        PairResult::LockedOut { retry_after_secs } => (
+            StatusCode::TOO_MANY_REQUESTS,
+            Json(json!({
+                "ok": false,
+                "code": "locked_out",
+                "retry_after_secs": retry_after_secs,
+                "detail": format!("Too many failed attempts. Try again in {retry_after_secs}s.")
+            })),
+        )
+            .into_response(),
+    }
+}
+
+async fn api_logout(State(state): State<AppState>) -> Response {
+    let secure_flag = if state.tls_enabled { "; Secure" } else { "" };
+    let cookie = format!("{COOKIE_NAME}=; Path=/; HttpOnly; SameSite=Lax; Max-Age=0{secure_flag}");
+    let mut resp = (StatusCode::OK, Json(json!({ "ok": true }))).into_response();
+    if let Ok(val) = HeaderValue::from_str(&cookie) {
+        resp.headers_mut().insert(header::SET_COOKIE, val);
+    }
+    resp
+}
+
+// --- Drive Power & Status Handlers ---
 
 async fn api_list_drives(State(state): State<AppState>) -> Json<Value> {
     let cfg = state.load_cfg();
@@ -425,25 +534,16 @@ async fn serve_file_with_disposition(
     req: Request,
     disposition: String,
 ) -> Result<Response, ApiError> {
-    use tower_http::services::ServeFile;
-    let svc = ServeFile::new(&target);
-    let mut resp = tower_service_call(svc, req).await?;
+    let mut svc = ServeFile::new(&target);
+    let mut resp = svc
+        .try_call(req)
+        .await
+        .map_err(|e| ApiError::new(StatusCode::INTERNAL_SERVER_ERROR, format!("File serve error: {e}")))?
+        .into_response();
     if let Ok(val) = HeaderValue::from_str(&disposition) {
         resp.headers_mut().insert(header::CONTENT_DISPOSITION, val);
     }
     Ok(resp)
-}
-
-async fn tower_service_call(
-    mut svc: ServeFile,
-    req: Request,
-) -> Result<Response, ApiError> {
-    use tower_http::services::fs::ServeFileSystemResponseBody;
-    let resp: axum::http::Response<ServeFileSystemResponseBody> = svc
-        .try_call(req)
-        .await
-        .map_err(|e| ApiError::new(StatusCode::INTERNAL_SERVER_ERROR, format!("File serve error: {e}")))?;
-    Ok(resp.into_response())
 }
 
 async fn api_download_file(
@@ -658,8 +758,7 @@ pub fn create_router(state: AppState) -> Router {
 
     let upload_route = post(api_upload_files).layer(DefaultBodyLimit::disable());
 
-    let api_router = Router::new()
-        .route("/info", get(api_info))
+    let protected_api = Router::new()
         .route("/drives", get(api_list_drives))
         .route("/drives/{drive_id}", get(api_get_drive))
         .route("/drives/{drive_id}/on", post(api_drive_on))
@@ -673,7 +772,17 @@ pub fn create_router(state: AppState) -> Router {
         .route("/drives/{drive_id}/mkdir", post(api_mkdir))
         .route("/drives/{drive_id}/rename", post(api_rename))
         .route("/drives/{drive_id}/delete", post(api_delete))
-        .fallback(api_not_found);
+        .layer(middleware::from_fn_with_state(
+            state.clone(),
+            require_auth_middleware,
+        ));
+
+    let public_api = Router::new()
+        .route("/info", get(api_info))
+        .route("/pair", post(api_pair))
+        .route("/logout", post(api_logout));
+
+    let api_router = public_api.merge(protected_api).fallback(api_not_found);
 
     let mut router = Router::new().nest("/api", api_router);
 
@@ -687,20 +796,71 @@ pub fn create_router(state: AppState) -> Router {
     router.with_state(state).layer(cors)
 }
 
+async fn redirect_http_to_https(mut stream: TcpStream, port: u16) {
+    let mut buf = [0u8; 2048];
+    let n = match tokio::time::timeout(Duration::from_secs(3), stream.read(&mut buf)).await {
+        Ok(Ok(n)) if n > 0 => n,
+        _ => return,
+    };
+    let req = String::from_utf8_lossy(&buf[..n]);
+    let mut lines = req.lines();
+    let target = lines
+        .next()
+        .and_then(|l| l.split_whitespace().nth(1))
+        .filter(|p| p.starts_with('/'))
+        .unwrap_or("/");
+    let host = lines
+        .find_map(|l| {
+            let (k, v) = l.split_once(':')?;
+            if k.eq_ignore_ascii_case("host") {
+                Some(v.trim().to_string())
+            } else {
+                None
+            }
+        })
+        .unwrap_or_else(|| format!("{}:{port}", get_lan_ip()));
+    let location = format!("https://{host}{target}");
+    let body = format!("Redirecting to {location}\n");
+    let resp = format!(
+        "HTTP/1.1 302 Found\r\n\
+         Location: {location}\r\n\
+         Content-Type: text/plain\r\n\
+         Content-Length: {}\r\n\
+         Connection: close\r\n\r\n\
+         {body}",
+        body.len()
+    );
+    let _ = stream.write_all(resp.as_bytes()).await;
+    let _ = stream.shutdown().await;
+}
+
 pub async fn run_server(
     host: Option<String>,
     port: Option<u16>,
     enable_tray: bool,
+    no_tls: bool,
+    no_pin: bool,
 ) -> Result<(), String> {
     let cfg = load_app_config();
     let bind_host = host.unwrap_or(cfg.web_host);
     let bind_port = port.unwrap_or(cfg.web_port);
+    let tls_enabled = cfg.tls && !no_tls;
+    let require_pin = cfg.require_pin && !no_pin;
+
+    let auth = Arc::new(AuthManager::load_or_create()?);
+    if require_pin {
+        info!("Pairing PIN: {}", auth.pin());
+    }
 
     let tray_notify = if enable_tray {
         let notify = Arc::new(Notify::new());
         let notify_c = notify.clone();
+        let auth_c = auth.clone();
         tokio::spawn(async move {
-            if let Err(e) = crate::tray::run_tray_loop(Some(notify_c)).await {
+            if let Err(e) =
+                crate::tray::run_tray_loop(Some(notify_c), Some(auth_c), tls_enabled, require_pin)
+                    .await
+            {
                 warn!("System tray stopped: {}", e);
             }
         });
@@ -709,7 +869,7 @@ pub async fn run_server(
         None
     };
 
-    let state = AppState::new(tray_notify);
+    let state = AppState::new(auth, tls_enabled, require_pin, tray_notify);
     let app = create_router(state);
 
     let addr: SocketAddr = format!("{bind_host}:{bind_port}")
@@ -721,18 +881,88 @@ pub async fn run_server(
         .map_err(|e| format!("Failed to bind {addr}: {e}"))?;
 
     let lan_ip = get_lan_ip();
+    let scheme = if tls_enabled { "https" } else { "http" };
     info!(
-        "Starting UziDrive Web (Rust) on http://{}:{} (LAN: http://{}:{})",
-        bind_host, bind_port, lan_ip, bind_port
+        "Starting UziDrive Web (Rust) on {scheme}://{bind_host}:{bind_port} (LAN: {scheme}://{lan_ip}:{bind_port}, TLS={tls_enabled}, PIN={require_pin})"
     );
 
-    axum::serve(listener, app)
-        .with_graceful_shutdown(shutdown_signal())
-        .await
-        .map_err(|e| {
-            error!("Server error: {}", e);
-            e.to_string()
-        })
+    if !tls_enabled {
+        return axum::serve(listener, app)
+            .with_graceful_shutdown(shutdown_signal())
+            .await
+            .map_err(|e| {
+                error!("Server error: {}", e);
+                e.to_string()
+            });
+    }
+
+    let tls_cfg = load_or_generate_tls_config()?;
+    let acceptor = TlsAcceptor::from(tls_cfg);
+
+    let shutdown = shutdown_signal();
+    tokio::pin!(shutdown);
+
+    loop {
+        tokio::select! {
+            _ = &mut shutdown => {
+                break;
+            }
+            accept_res = listener.accept() => {
+                let (stream, peer) = match accept_res {
+                    Ok(pair) => pair,
+                    Err(e) => {
+                        warn!("TCP accept error: {}", e);
+                        tokio::time::sleep(Duration::from_millis(50)).await;
+                        continue;
+                    }
+                };
+                let _ = stream.set_nodelay(true);
+                let acceptor_c = acceptor.clone();
+                let router_c = app.clone();
+                tokio::spawn(async move {
+                    // Peek first byte: TLS ClientHello always starts with 0x16.
+                    // Redirect plain http:// requests cleanly to https:// on the same port.
+                    let mut first = [0u8; 1];
+                    match tokio::time::timeout(Duration::from_secs(5), stream.peek(&mut first)).await {
+                        Ok(Ok(1)) if first[0] != 0x16 => {
+                            redirect_http_to_https(stream, bind_port).await;
+                            return;
+                        }
+                        Ok(Ok(1)) => {}
+                        _ => return,
+                    }
+
+                    let tls_stream = match tokio::time::timeout(
+                        Duration::from_secs(10),
+                        acceptor_c.accept(stream),
+                    )
+                    .await
+                    {
+                        Ok(Ok(s)) => s,
+                        Ok(Err(e)) => {
+                            debug!("TLS handshake error from {peer}: {e}");
+                            return;
+                        }
+                        Err(_) => {
+                            debug!("TLS handshake timed out from {peer}");
+                            return;
+                        }
+                    };
+
+                    let io = TokioIo::new(tls_stream);
+                    let service = TowerToHyperService::new(router_c);
+                    if let Err(e) = AutoServerBuilder::new(TokioExecutor::new())
+                        .serve_connection_with_upgrades(io, service)
+                        .await
+                    {
+                        debug!("HTTPS connection error from {peer}: {e}");
+                    }
+                });
+            }
+        }
+    }
+
+    Ok(())
 }
 
 async fn shutdown_signal() {
@@ -766,7 +996,7 @@ mod tests {
     use tempfile::TempDir;
     use tower::ServiceExt;
 
-    fn make_test_app(mounted: bool) -> (TempDir, PathBuf, Router) {
+    fn make_test_app(mounted: bool, require_pin: bool) -> (TempDir, PathBuf, Router) {
         let tmp = TempDir::new().unwrap();
         let drive_root = tmp.path().join("FakeDrive");
         std::fs::create_dir(&drive_root).unwrap();
@@ -785,7 +1015,11 @@ mod tests {
             ..Default::default()
         };
 
-        let mut state = AppState::new(None);
+        let auth = Arc::new(AuthManager::for_test(
+            "654321",
+            "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef",
+        ));
+        let mut state = AppState::new(auth, true, require_pin, None);
         state.config_override = Some(cfg);
         state.root_override = if mounted {
             Some(drive_root.clone())
@@ -802,8 +1036,104 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn pin_auth_blocks_unauthenticated_and_allows_paired_cookie_and_bearer() {
+        let (_tmp, _root, app) = make_test_app(true, true);
+
+        // /api/info is public and reports require_pin=true, authenticated=false
+        let r_info = app
+            .clone()
+            .oneshot(Request::builder().uri("/api/info").body(Body::empty()).unwrap())
+            .await
+            .unwrap();
+        assert_eq!(r_info.status(), StatusCode::OK);
+        let j_info = read_json(r_info).await;
+        assert_eq!(j_info["require_pin"], true);
+        assert_eq!(j_info["tls"], true);
+        assert_eq!(j_info["authenticated"], false);
+
+        // Protected route rejected with 401
+        let r_unauth = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/api/drives/demo/files")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(r_unauth.status(), StatusCode::UNAUTHORIZED);
+
+        // Wrong PIN rejected with 401
+        let r_bad = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method(Method::POST)
+                    .uri("/api/pair")
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(r#"{"pin":"000000"}"#))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(r_bad.status(), StatusCode::UNAUTHORIZED);
+
+        // Correct PIN returns token + Set-Cookie
+        let r_pair = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method(Method::POST)
+                    .uri("/api/pair")
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(r#"{"pin":"654321"}"#))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(r_pair.status(), StatusCode::OK);
+        let set_cookie = r_pair.headers()[header::SET_COOKIE]
+            .to_str()
+            .unwrap()
+            .to_string();
+        assert!(set_cookie.contains("uzidrive_token="));
+        assert!(set_cookie.contains("HttpOnly"));
+        assert!(set_cookie.contains("Secure"));
+        let j_pair = read_json(r_pair).await;
+        let token = j_pair["token"].as_str().unwrap().to_string();
+
+        // Authorized via Bearer header
+        let r_bearer = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/api/drives/demo/files")
+                    .header(header::AUTHORIZATION, format!("Bearer {token}"))
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(r_bearer.status(), StatusCode::OK);
+
+        // Authorized via HttpOnly Cookie (used by <video>, <img>, <a download>)
+        let r_cookie = app
+            .oneshot(
+                Request::builder()
+                    .uri("/api/drives/demo/stream?path=Movies/notes.txt")
+                    .header(header::COOKIE, format!("uzidrive_token={token}"))
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(r_cookie.status(), StatusCode::OK);
+    }
+
+    #[tokio::test]
     async fn info_and_list_files_hide_system_folders() {
-        let (_tmp, _root, app) = make_test_app(true);
+        let (_tmp, _root, app) = make_test_app(true, false);
 
         let r_info = app
             .clone()
@@ -856,7 +1186,7 @@ mod tests {
 
     #[tokio::test]
     async fn blocks_path_traversal() {
-        let (_tmp, _root, app) = make_test_app(true);
+        let (_tmp, _root, app) = make_test_app(true, false);
 
         let r = app
             .clone()
@@ -884,7 +1214,7 @@ mod tests {
 
     #[tokio::test]
     async fn unmounted_drive_returns_409() {
-        let (_tmp, _root, app) = make_test_app(false);
+        let (_tmp, _root, app) = make_test_app(false, false);
         let r = app
             .oneshot(
                 Request::builder()
@@ -899,7 +1229,7 @@ mod tests {
 
     #[tokio::test]
     async fn full_crud_upload_search_stream_and_zip() {
-        let (_tmp, root, app) = make_test_app(true);
+        let (_tmp, root, app) = make_test_app(true, false);
 
         // 1. Create folder
         let r = app

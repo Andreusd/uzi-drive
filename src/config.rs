@@ -229,6 +229,10 @@ pub struct AppConfig {
     pub web_host: String,
     #[serde(default = "default_web_port")]
     pub web_port: u16,
+    #[serde(default = "default_true")]
+    pub tls: bool,
+    #[serde(default = "default_true")]
+    pub require_pin: bool,
     #[serde(default = "default_drives")]
     pub drives: Vec<DriveConfig>,
 }
@@ -244,6 +248,8 @@ impl Default for AppConfig {
             notifications: true,
             web_host: default_web_host(),
             web_port: default_web_port(),
+            tls: true,
+            require_pin: true,
             drives: default_drives(),
         }
     }
@@ -309,6 +315,11 @@ pub fn load_app_config_from(path: &Path) -> AppConfig {
             .and_then(|v| v.as_u64())
             .and_then(|n| u16::try_from(n).ok())
             .unwrap_or(8001);
+        let tls = obj.get("tls").and_then(|v| v.as_bool()).unwrap_or(true);
+        let require_pin = obj
+            .get("require_pin")
+            .and_then(|v| v.as_bool())
+            .unwrap_or(true);
         let version = obj
             .get("version")
             .and_then(|v| v.as_u64())
@@ -331,6 +342,8 @@ pub fn load_app_config_from(path: &Path) -> AppConfig {
             notifications: global_notif,
             web_host,
             web_port,
+            tls,
+            require_pin,
             drives,
         };
     }
@@ -342,6 +355,8 @@ pub fn load_app_config_from(path: &Path) -> AppConfig {
         notifications: drive.notifications,
         web_host: default_web_host(),
         web_port: default_web_port(),
+        tls: true,
+        require_pin: true,
         drives: vec![drive],
     }
 }
