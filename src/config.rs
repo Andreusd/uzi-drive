@@ -137,12 +137,26 @@ fn default_web_port() -> u16 {
     8001
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum DriveKind {
+    #[default]
+    External,
+    Internal,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub struct DriveConfig {
     #[serde(default = "default_id")]
     pub id: String,
     #[serde(default = "default_name")]
     pub name: String,
+    #[serde(default)]
+    pub kind: DriveKind,
+    #[serde(default)]
+    pub read_only: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub show_in_tray: Option<bool>,
     #[serde(default = "default_disk_by_id")]
     pub disk_by_id: String,
     #[serde(default = "default_crypto_part_suffix")]
@@ -178,6 +192,9 @@ impl Default for DriveConfig {
         Self {
             id: default_id(),
             name: default_name(),
+            kind: DriveKind::External,
+            read_only: false,
+            show_in_tray: None,
             disk_by_id: default_disk_by_id(),
             crypto_part_suffix: default_crypto_part_suffix(),
             crypto_uuid: default_crypto_uuid(),
@@ -197,6 +214,25 @@ impl Default for DriveConfig {
 }
 
 impl DriveConfig {
+    pub fn is_internal(&self) -> bool {
+        self.kind == DriveKind::Internal
+    }
+
+    pub fn is_shown_in_tray(&self) -> bool {
+        self.show_in_tray.unwrap_or(!self.is_internal())
+    }
+
+    pub fn expanded_mountpoint(&self) -> String {
+        let trimmed = self.mountpoint.trim();
+        if trimmed == "~" {
+            return home_dir().to_string_lossy().into_owned();
+        }
+        if let Some(rest) = trimmed.strip_prefix("~/") {
+            return home_dir().join(rest).to_string_lossy().into_owned();
+        }
+        self.mountpoint.clone()
+    }
+
     pub fn crypto_part_by_id(&self) -> String {
         format!("{}{}", self.disk_by_id, self.crypto_part_suffix)
     }
@@ -510,5 +546,35 @@ mod tests {
         assert!(resolve_drive(&loaded, None).is_err());
         assert!(resolve_drive(&loaded, Some("drive")).is_err());
         assert!(resolve_drive(&loaded, Some("nonexistent")).is_err());
+    }
+
+    #[test]
+    fn internal_drive_defaults_and_tilde_expansion() {
+        let tmp = TempDir::new().unwrap();
+        let cfg_path = tmp.path().join("config.json");
+        fs::write(
+            &cfg_path,
+            r#"{
+              "version": 2,
+              "drives": [
+                {
+                  "id": "internal",
+                  "name": "Internal Storage",
+                  "kind": "internal",
+                  "mountpoint": "~",
+                  "read_only": true
+                }
+              ]
+            }"#,
+        )
+        .unwrap();
+
+        let loaded = load_app_config_from(&cfg_path);
+        assert_eq!(loaded.drives.len(), 1);
+        let d = &loaded.drives[0];
+        assert!(d.is_internal());
+        assert!(d.read_only);
+        assert!(!d.is_shown_in_tray());
+        assert_eq!(d.expanded_mountpoint(), home_dir().to_string_lossy());
     }
 }

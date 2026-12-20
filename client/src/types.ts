@@ -1,4 +1,5 @@
 export type DriveState = 'off' | 'disconnected' | 'locked' | 'unlocked' | 'mounted' | 'stale';
+export type DriveKind = 'external' | 'internal';
 
 export interface BusyProcess {
   pid: number;
@@ -18,6 +19,8 @@ export interface DriveOperation {
 export interface DriveStatus {
   drive_id: string;
   name: string;
+  kind?: DriveKind;
+  read_only?: boolean;
   state: DriveState;
   mountpoint: string;
   disk_device: string | null;

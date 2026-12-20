@@ -1,6 +1,6 @@
 //! Core drive power, BitLocker, mount, and busy-process controller for UziDrive.
 
-use crate::config::{DriveConfig, runtime_dir};
+use crate::config::{DriveConfig, DriveKind, runtime_dir};
 use crate::keyring::{
     get_passphrase, has_passphrase, prompt_passphrase_gui, session_dbus_env, store_passphrase,
 };
@@ -86,6 +86,10 @@ pub struct DriveStatus {
     pub state: DriveState,
     pub drive_id: String,
     pub name: String,
+    #[serde(default)]
+    pub kind: DriveKind,
+    #[serde(default)]
+    pub read_only: bool,
     pub mountpoint: String,
     pub disk_device: Option<String>,
     pub crypto_device: Option<String>,
@@ -473,6 +477,43 @@ fn statvfs_gb(path: &str) -> Option<(f64, f64, f64)> {
 
 /// Inspect current drive state with ZERO disk spin-up I/O.
 pub async fn get_status(cfg: &DriveConfig, include_keyring: bool) -> DriveStatus {
+    if cfg.is_internal() {
+        let effective_mnt = cfg.expanded_mountpoint();
+        let available = !effective_mnt.is_empty() && Path::new(&effective_mnt).is_dir();
+        let state = if available {
+            DriveState::Mounted
+        } else {
+            DriveState::Disconnected
+        };
+        let (total_gb, used_gb, free_gb) = if available {
+            match statvfs_gb(&effective_mnt) {
+                Some((t, u, f)) => (Some(t), Some(u), Some(f)),
+                None => (None, None, None),
+            }
+        } else {
+            (None, None, None)
+        };
+
+        return DriveStatus {
+            state,
+            drive_id: cfg.id.clone(),
+            name: cfg.name.clone(),
+            kind: cfg.kind,
+            read_only: cfg.read_only,
+            mountpoint: effective_mnt,
+            disk_device: None,
+            crypto_device: None,
+            mapper_path: None,
+            port_disabled: false,
+            keyring_saved: false,
+            total_gb,
+            used_gb,
+            free_gb,
+            busy_processes: Vec::new(),
+            operation: None,
+        };
+    }
+
     let port_disabled = is_port_disabled(cfg);
     let disk_dev = resolve_disk_device(cfg);
     let crypto_dev = resolve_crypto_device(cfg);
@@ -530,6 +571,8 @@ pub async fn get_status(cfg: &DriveConfig, include_keyring: bool) -> DriveStatus
         state,
         drive_id: cfg.id.clone(),
         name: cfg.name.clone(),
+        kind: cfg.kind,
+        read_only: cfg.read_only,
         mountpoint: effective_mnt,
         disk_device: disk_dev,
         crypto_device: crypto_dev,
@@ -728,6 +771,16 @@ pub async fn power_on(
     prompt_gui: bool,
     on_status: Option<&(dyn Fn(&str) + Send + Sync)>,
 ) -> ActionResult {
+    if cfg.is_internal() {
+        return ActionResult {
+            ok: false,
+            code: "not_supported".to_string(),
+            drive_id: cfg.id.clone(),
+            message: format!("{} is internal storage and cannot be powered on/off.", cfg.name),
+            blockers: Vec::new(),
+            status: Some(get_status(cfg, false).await),
+        };
+    }
     clear_cancel(Some(&cfg.id));
     let status = get_status(cfg, false).await;
 
@@ -1031,6 +1084,16 @@ pub async fn power_off(
     timeout_sec: Option<u64>,
     on_status: Option<&(dyn Fn(&str) + Send + Sync)>,
 ) -> ActionResult {
+    if cfg.is_internal() {
+        return ActionResult {
+            ok: false,
+            code: "not_supported".to_string(),
+            drive_id: cfg.id.clone(),
+            message: format!("{} is internal storage and cannot be powered on/off.", cfg.name),
+            blockers: Vec::new(),
+            status: Some(get_status(cfg, false).await),
+        };
+    }
     clear_cancel(Some(&cfg.id));
     let status = get_status(cfg, false).await;
 
@@ -1369,6 +1432,16 @@ pub async fn toggle_drive(
     prompt_gui: bool,
     on_status: Option<&(dyn Fn(&str) + Send + Sync)>,
 ) -> ActionResult {
+    if cfg.is_internal() {
+        return ActionResult {
+            ok: false,
+            code: "not_supported".to_string(),
+            drive_id: cfg.id.clone(),
+            message: format!("{} is internal storage and cannot be toggled.", cfg.name),
+            blockers: Vec::new(),
+            status: Some(get_status(cfg, false).await),
+        };
+    }
     let status = get_status(cfg, false).await;
     match status.state {
         DriveState::Mounted | DriveState::Unlocked | DriveState::Stale => {

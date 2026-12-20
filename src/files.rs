@@ -153,7 +153,29 @@ pub fn is_hidden_name(name: &str) -> bool {
     name.starts_with('.') || SYSTEM_HIDDEN_NAMES.contains(&name)
 }
 
+pub fn ensure_writable(cfg: &DriveConfig) -> Result<(), FileAccessError> {
+    if cfg.read_only {
+        return Err(FileAccessError::new(
+            403,
+            format!("{} is configured as read-only.", cfg.name),
+        ));
+    }
+    Ok(())
+}
+
 pub fn get_mounted_root(cfg: &DriveConfig) -> Result<PathBuf, FileAccessError> {
+    if cfg.is_internal() {
+        let mnt_path = cfg.expanded_mountpoint();
+        if mnt_path.is_empty() || !Path::new(&mnt_path).is_dir() {
+            return Err(FileAccessError::new(
+                409,
+                format!("{} directory '{}' is not available.", cfg.name, mnt_path),
+            ));
+        }
+        return fs::canonicalize(&mnt_path)
+            .map_err(|e| FileAccessError::new(500, format!("Cannot access directory: {e}")));
+    }
+
     let mnt = find_active_mountpoint(cfg);
     let Some(mnt_path) = mnt.filter(|m| Path::new(m).is_dir()) else {
         return Err(FileAccessError::new(
@@ -413,7 +435,11 @@ pub fn search_files(
     let mut results: Vec<FileEntry> = Vec::new();
     let mut truncated = false;
 
-    let walker = WalkDir::new(&start).min_depth(1).into_iter().filter_entry(|e| {
+    let mut walk_builder = WalkDir::new(&start).min_depth(1);
+    if cfg.is_internal() {
+        walk_builder = walk_builder.same_file_system(true);
+    }
+    let walker = walk_builder.into_iter().filter_entry(|e| {
         if show_hidden {
             true
         } else {
@@ -475,6 +501,7 @@ pub fn create_folder(
     name: &str,
     root_override: Option<&Path>,
 ) -> Result<FileEntry, FileAccessError> {
+    ensure_writable(cfg)?;
     let folder_name = validate_filename(name)?;
     let root = resolve_root(cfg, root_override)?;
     let parent = resolve_jailed_path(&root, parent_rel, true)?;
@@ -512,6 +539,7 @@ pub fn rename_or_move(
     dest_dir_rel: Option<&str>,
     root_override: Option<&Path>,
 ) -> Result<FileEntry, FileAccessError> {
+    ensure_writable(cfg)?;
     let root = resolve_root(cfg, root_override)?;
     let src = resolve_jailed_path(&root, rel_path, true)?;
     if src == root {
@@ -581,6 +609,7 @@ pub fn delete_path(
     rel_path: &str,
     root_override: Option<&Path>,
 ) -> Result<DeleteResult, FileAccessError> {
+    ensure_writable(cfg)?;
     let root = resolve_root(cfg, root_override)?;
     let target = resolve_jailed_path(&root, rel_path, true)?;
     if target == root {
@@ -619,6 +648,7 @@ pub fn resolve_upload_destination(
     overwrite: bool,
     root_override: Option<&Path>,
 ) -> Result<(PathBuf, PathBuf), FileAccessError> {
+    ensure_writable(cfg)?;
     let base_name = Path::new(filename)
         .file_name()
         .map(|s| s.to_string_lossy().into_owned())
@@ -707,7 +737,11 @@ pub fn build_zip_tempfile(
             .compression_method(CompressionMethod::Stored)
             .large_file(true);
 
-        for entry in WalkDir::new(&target).into_iter().flatten() {
+        let mut walk_builder = WalkDir::new(&target);
+        if cfg.is_internal() {
+            walk_builder = walk_builder.same_file_system(true);
+        }
+        for entry in walk_builder.into_iter().flatten() {
             if !entry.file_type().is_file() {
                 continue;
             }

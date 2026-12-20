@@ -102,6 +102,8 @@ export default function FileExplorer({ drive, onPowerOn, onToast }: FileExplorer
 
   const driveId = drive?.drive_id || null;
   const isMounted = drive?.state === 'mounted';
+  const isInternal = drive?.kind === 'internal';
+  const isReadOnly = Boolean(drive?.read_only);
 
   // Reset path when switching drives
   useEffect(() => {
@@ -170,7 +172,7 @@ export default function FileExplorer({ drive, onPowerOn, onToast }: FileExplorer
   };
 
   const handleUpload = async (fileList: FileList | File[]) => {
-    if (!driveId || !isMounted) return;
+    if (!driveId || !isMounted || isReadOnly) return;
     const files = Array.from(fileList);
     if (!files.length) return;
     setUploadCount(files.length);
@@ -279,10 +281,12 @@ export default function FileExplorer({ drive, onPowerOn, onToast }: FileExplorer
           <p className="text-sm text-neutral-400 max-w-md mx-auto">
             {busy
               ? drive.operation?.message
-              : 'Turn the drive ON to wake its USB port, auto-unlock BitLocker, and browse files over LAN.'}
+              : isInternal
+                ? `Internal directory "${drive.mountpoint}" is currently unavailable.`
+                : 'Turn the drive ON to wake its USB port, auto-unlock BitLocker, and browse files over LAN.'}
           </p>
         </div>
-        {!busy && (
+        {!busy && !isInternal && (
           <button
             type="button"
             onClick={() => onPowerOn(drive)}
@@ -302,17 +306,23 @@ export default function FileExplorer({ drive, onPowerOn, onToast }: FileExplorer
     <section
       className="relative rounded-2xl border border-neutral-800/90 bg-neutral-900/55 overflow-hidden"
       onDragEnter={(e) => {
+        if (isReadOnly) return;
         e.preventDefault();
         dragDepthRef.current += 1;
         setIsDragging(true);
       }}
-      onDragOver={(e) => e.preventDefault()}
+      onDragOver={(e) => {
+        if (isReadOnly) return;
+        e.preventDefault();
+      }}
       onDragLeave={(e) => {
+        if (isReadOnly) return;
         e.preventDefault();
         dragDepthRef.current = Math.max(0, dragDepthRef.current - 1);
         if (dragDepthRef.current === 0) setIsDragging(false);
       }}
       onDrop={(e) => {
+        if (isReadOnly) return;
         e.preventDefault();
         dragDepthRef.current = 0;
         setIsDragging(false);
@@ -322,7 +332,7 @@ export default function FileExplorer({ drive, onPowerOn, onToast }: FileExplorer
       }}
     >
       {/* Drag-and-Drop Overlay */}
-      {isDragging && (
+      {isDragging && !isReadOnly && (
         <div className="absolute inset-0 z-30 flex flex-col items-center justify-center bg-neutral-950/90 border-2 border-dashed border-amber-400/80 rounded-2xl backdrop-blur-sm pointer-events-none">
           <Upload className="h-12 w-12 text-amber-400 mb-3 animate-bounce" />
           <p className="text-base font-semibold text-neutral-100">Drop files to upload to {drive.name}</p>
@@ -372,26 +382,35 @@ export default function FileExplorer({ drive, onPowerOn, onToast }: FileExplorer
           </nav>
 
           <div className="flex items-center gap-2 shrink-0">
-            <button
-              type="button"
-              onClick={() => fileInputRef.current?.click()}
-              disabled={uploadPct !== null}
-              className="inline-flex items-center gap-1.5 rounded-xl bg-amber-500 hover:bg-amber-400 px-3 py-1.5 text-xs font-semibold text-neutral-950 transition-colors disabled:opacity-50 cursor-pointer"
-            >
-              <Upload className="h-3.5 w-3.5" />
-              Upload
-            </button>
-            <button
-              type="button"
-              onClick={() => {
-                setNewFolderName('');
-                setMkdirOpen(true);
-              }}
-              className="inline-flex items-center gap-1.5 rounded-xl bg-neutral-800 hover:bg-neutral-700 border border-neutral-700/80 px-3 py-1.5 text-xs font-medium text-neutral-200 transition-colors cursor-pointer"
-            >
-              <FolderPlus className="h-3.5 w-3.5" />
-              <span className="hidden sm:inline">New Folder</span>
-            </button>
+            {isReadOnly ? (
+              <span className="inline-flex items-center gap-1.5 rounded-xl bg-sky-500/10 border border-sky-500/25 px-3 py-1.5 text-xs font-medium text-sky-300">
+                <Eye className="h-3.5 w-3.5" />
+                Read-only
+              </span>
+            ) : (
+              <>
+                <button
+                  type="button"
+                  onClick={() => fileInputRef.current?.click()}
+                  disabled={uploadPct !== null}
+                  className="inline-flex items-center gap-1.5 rounded-xl bg-amber-500 hover:bg-amber-400 px-3 py-1.5 text-xs font-semibold text-neutral-950 transition-colors disabled:opacity-50 cursor-pointer"
+                >
+                  <Upload className="h-3.5 w-3.5" />
+                  Upload
+                </button>
+                <button
+                  type="button"
+                  onClick={() => {
+                    setNewFolderName('');
+                    setMkdirOpen(true);
+                  }}
+                  className="inline-flex items-center gap-1.5 rounded-xl bg-neutral-800 hover:bg-neutral-700 border border-neutral-700/80 px-3 py-1.5 text-xs font-medium text-neutral-200 transition-colors cursor-pointer"
+                >
+                  <FolderPlus className="h-3.5 w-3.5" />
+                  <span className="hidden sm:inline">New Folder</span>
+                </button>
+              </>
+            )}
             {currentPath && (
               <a
                 href={getDownloadUrl(drive.drive_id, currentPath)}
@@ -540,7 +559,11 @@ export default function FileExplorer({ drive, onPowerOn, onToast }: FileExplorer
         <div className="py-16 text-center space-y-2">
           <Folder className="h-10 w-10 mx-auto text-neutral-700" />
           <p className="text-sm text-neutral-400">
-            {activeSearch ? `No files matching "${activeSearch}".` : 'This folder is empty. Drop files here to upload.'}
+            {activeSearch
+              ? `No files matching "${activeSearch}".`
+              : isReadOnly
+                ? 'This folder is empty.'
+                : 'This folder is empty. Drop files here to upload.'}
           </p>
         </div>
       ) : viewMode === 'list' ? (
@@ -616,25 +639,29 @@ export default function FileExplorer({ drive, onPowerOn, onToast }: FileExplorer
                       >
                         <Download className="h-4 w-4" />
                       </a>
-                      <button
-                        type="button"
-                        onClick={() => {
-                          setRenameTarget(entry);
-                          setRenameName(entry.name);
-                        }}
-                        className="rounded-lg p-1.5 text-neutral-400 hover:bg-neutral-700/80 hover:text-sky-300 transition-colors cursor-pointer"
-                        title="Rename"
-                      >
-                        <Pencil className="h-4 w-4" />
-                      </button>
-                      <button
-                        type="button"
-                        onClick={() => setDeleteTarget(entry)}
-                        className="rounded-lg p-1.5 text-neutral-400 hover:bg-red-500/20 hover:text-red-300 transition-colors cursor-pointer"
-                        title="Delete"
-                      >
-                        <Trash2 className="h-4 w-4" />
-                      </button>
+                      {!isReadOnly && (
+                        <>
+                          <button
+                            type="button"
+                            onClick={() => {
+                              setRenameTarget(entry);
+                              setRenameName(entry.name);
+                            }}
+                            className="rounded-lg p-1.5 text-neutral-400 hover:bg-neutral-700/80 hover:text-sky-300 transition-colors cursor-pointer"
+                            title="Rename"
+                          >
+                            <Pencil className="h-4 w-4" />
+                          </button>
+                          <button
+                            type="button"
+                            onClick={() => setDeleteTarget(entry)}
+                            className="rounded-lg p-1.5 text-neutral-400 hover:bg-red-500/20 hover:text-red-300 transition-colors cursor-pointer"
+                            title="Delete"
+                          >
+                            <Trash2 className="h-4 w-4" />
+                          </button>
+                        </>
+                      )}
                     </div>
                   </td>
                 </tr>
@@ -664,14 +691,16 @@ export default function FileExplorer({ drive, onPowerOn, onToast }: FileExplorer
                   >
                     <Download className="h-3.5 w-3.5" />
                   </a>
-                  <button
-                    type="button"
-                    onClick={() => setDeleteTarget(entry)}
-                    className="rounded p-1 text-neutral-400 hover:text-red-300 hover:bg-red-500/20 cursor-pointer"
-                    title="Delete"
-                  >
-                    <Trash2 className="h-3.5 w-3.5" />
-                  </button>
+                  {!isReadOnly && (
+                    <button
+                      type="button"
+                      onClick={() => setDeleteTarget(entry)}
+                      className="rounded p-1 text-neutral-400 hover:text-red-300 hover:bg-red-500/20 cursor-pointer"
+                      title="Delete"
+                    >
+                      <Trash2 className="h-3.5 w-3.5" />
+                    </button>
+                  )}
                 </div>
               </div>
               <div>
@@ -692,7 +721,11 @@ export default function FileExplorer({ drive, onPowerOn, onToast }: FileExplorer
             {listing.folders_count} folder{listing.folders_count === 1 ? '' : 's'} • {listing.files_count} file
             {listing.files_count === 1 ? '' : 's'}
           </span>
-          <span className="hidden sm:inline">Tip: Drag &amp; drop files anywhere to upload</span>
+          <span className="hidden sm:inline">
+            {isReadOnly
+              ? 'Read-only mode — browsing, preview & downloads enabled'
+              : 'Tip: Drag & drop files anywhere to upload'}
+          </span>
         </div>
       )}
 

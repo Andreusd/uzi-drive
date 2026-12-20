@@ -69,8 +69,9 @@ export default function App() {
       setDrives(data.drives);
       setSelectedDriveId((prev) => {
         if (prev && data.drives.some((d) => d.drive_id === prev)) return prev;
-        const mounted = data.drives.find((d) => d.state === 'mounted');
-        return mounted?.drive_id || data.drives[0]?.drive_id || null;
+        const mountedExternal = data.drives.find((d) => d.kind !== 'internal' && d.state === 'mounted');
+        const mountedAny = data.drives.find((d) => d.state === 'mounted');
+        return mountedExternal?.drive_id || mountedAny?.drive_id || data.drives[0]?.drive_id || null;
       });
     } catch (err) {
       if (err instanceof UnauthorizedError) {
@@ -184,7 +185,12 @@ export default function App() {
   }
 
   const selectedDrive = drives.find((d) => d.drive_id === selectedDriveId) || null;
-  const mountedCount = drives.filter((d) => d.state === 'mounted').length;
+  const externalDrives = drives.filter((d) => d.kind !== 'internal');
+  const mountedExternalCount = externalDrives.filter((d) => d.state === 'mounted').length;
+  const statusPillText =
+    externalDrives.length > 0
+      ? `${mountedExternalCount}/${externalDrives.length} External ON`
+      : `${drives.filter((d) => d.state === 'mounted').length}/${drives.length} Online`;
 
   return (
     <div className="min-h-screen bg-neutral-950 text-neutral-100 flex flex-col">
@@ -201,7 +207,7 @@ export default function App() {
                   UziDrive
                 </h1>
                 <span className="rounded-full bg-neutral-800/90 border border-neutral-700/80 px-2 py-0.5 text-[11px] font-medium text-neutral-300">
-                  {mountedCount}/{drives.length} ON
+                  {statusPillText}
                 </span>
               </div>
             </div>

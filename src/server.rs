@@ -371,6 +371,13 @@ async fn api_drive_on(
     Query(q): Query<WaitQuery>,
 ) -> Result<Json<Value>, ApiError> {
     let (_, drv) = state.resolve_or_404(&drive_id)?;
+    if drv.is_internal() {
+        return Err(ApiError::with_code(
+            StatusCode::BAD_REQUEST,
+            "not_supported",
+            format!("{} is internal storage and does not support power control.", drv.name),
+        ));
+    }
     let lock = state.get_drive_lock(&drv.id);
 
     if q.wait {
@@ -416,6 +423,13 @@ async fn api_drive_off(
     Query(q): Query<OffQuery>,
 ) -> Result<Json<Value>, ApiError> {
     let (_, drv) = state.resolve_or_404(&drive_id)?;
+    if drv.is_internal() {
+        return Err(ApiError::with_code(
+            StatusCode::BAD_REQUEST,
+            "not_supported",
+            format!("{} is internal storage and does not support power control.", drv.name),
+        ));
+    }
     let lock = state.get_drive_lock(&drv.id);
 
     if q.wait || q.no_wait {
@@ -460,6 +474,13 @@ async fn api_drive_cancel(
     AxumPath(drive_id): AxumPath<String>,
 ) -> Result<Json<Value>, ApiError> {
     let (_, drv) = state.resolve_or_404(&drive_id)?;
+    if drv.is_internal() {
+        return Err(ApiError::with_code(
+            StatusCode::BAD_REQUEST,
+            "not_supported",
+            format!("{} is internal storage and does not support power control.", drv.name),
+        ));
+    }
     request_cancel(Some(&drv.id));
     state.notify_tray();
     Ok(Json(json!({
@@ -619,6 +640,13 @@ async fn api_upload_files(
     mut multipart: Multipart,
 ) -> Result<Json<Value>, ApiError> {
     let (_, drv) = state.resolve_or_404(&drive_id)?;
+    if drv.read_only {
+        return Err(ApiError::with_code(
+            StatusCode::FORBIDDEN,
+            "read_only",
+            format!("{} is configured as read-only.", drv.name),
+        ));
+    }
     let mut rel_path = String::new();
     let mut overwrite = false;
     let mut uploaded = Vec::new();
@@ -711,6 +739,13 @@ async fn api_mkdir(
     Json(payload): Json<MkdirPayload>,
 ) -> Result<Json<Value>, ApiError> {
     let (_, drv) = state.resolve_or_404(&drive_id)?;
+    if drv.read_only {
+        return Err(ApiError::with_code(
+            StatusCode::FORBIDDEN,
+            "read_only",
+            format!("{} is configured as read-only.", drv.name),
+        ));
+    }
     let entry = create_folder(&drv, &payload.path, &payload.name, state.root_override.as_deref())?;
     Ok(Json(json!({ "ok": true, "entry": entry })))
 }
@@ -721,6 +756,13 @@ async fn api_rename(
     Json(payload): Json<RenamePayload>,
 ) -> Result<Json<Value>, ApiError> {
     let (_, drv) = state.resolve_or_404(&drive_id)?;
+    if drv.read_only {
+        return Err(ApiError::with_code(
+            StatusCode::FORBIDDEN,
+            "read_only",
+            format!("{} is configured as read-only.", drv.name),
+        ));
+    }
     let entry = rename_or_move(
         &drv,
         &payload.path,
@@ -737,6 +779,13 @@ async fn api_delete(
     Json(payload): Json<DeletePayload>,
 ) -> Result<Json<Value>, ApiError> {
     let (_, drv) = state.resolve_or_404(&drive_id)?;
+    if drv.read_only {
+        return Err(ApiError::with_code(
+            StatusCode::FORBIDDEN,
+            "read_only",
+            format!("{} is configured as read-only.", drv.name),
+        ));
+    }
     let res = delete_path(&drv, &payload.path, state.root_override.as_deref())?;
     Ok(Json(json!({
         "ok": true,
@@ -1370,5 +1419,129 @@ mod tests {
             .unwrap();
         assert_eq!(r.status(), StatusCode::OK);
         assert!(!root.join("Uploads").exists());
+    }
+
+    #[tokio::test]
+    async fn internal_read_only_drive_allows_reads_and_blocks_writes_and_power() {
+        let tmp = TempDir::new().unwrap();
+        let home_root = tmp.path().join("FakeHome");
+        std::fs::create_dir(&home_root).unwrap();
+        std::fs::write(home_root.join("readme.txt"), "internal-content").unwrap();
+
+        let cfg = AppConfig {
+            drives: vec![DriveConfig {
+                id: "internal".into(),
+                name: "Internal Storage".into(),
+                kind: crate::config::DriveKind::Internal,
+                read_only: true,
+                show_in_tray: Some(false),
+                mountpoint: home_root.to_string_lossy().into_owned(),
+                notifications: false,
+                ..Default::default()
+            }],
+            ..Default::default()
+        };
+
+        let auth = Arc::new(AuthManager::for_test(
+            "654321",
+            "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef",
+        ));
+        let mut state = AppState::new(auth, true, false, None);
+        state.config_override = Some(cfg);
+        let app = create_router(state);
+
+        // Status reports internal, mounted, read_only=true
+        let r_drv = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/api/drives/internal")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(r_drv.status(), StatusCode::OK);
+        let j_drv = read_json(r_drv).await;
+        assert_eq!(j_drv["kind"], "internal");
+        assert_eq!(j_drv["read_only"], true);
+        assert_eq!(j_drv["state"], "mounted");
+
+        // Listing works without root_override (uses expanded_mountpoint directly)
+        let r_list = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/api/drives/internal/files")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(r_list.status(), StatusCode::OK);
+        let j_list = read_json(r_list).await;
+        assert_eq!(j_list["entries"][0]["name"], "readme.txt");
+
+        // Power controls rejected with 400
+        for ep in ["on", "off", "cancel"] {
+            let r_pwr = app
+                .clone()
+                .oneshot(
+                    Request::builder()
+                        .method(Method::POST)
+                        .uri(format!("/api/drives/internal/{ep}"))
+                        .body(Body::empty())
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(r_pwr.status(), StatusCode::BAD_REQUEST);
+        }
+
+        // Write operations rejected with 403
+        let r_mkdir = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method(Method::POST)
+                    .uri("/api/drives/internal/mkdir")
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(r#"{"path":"","name":"NewDir"}"#))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(r_mkdir.status(), StatusCode::FORBIDDEN);
+
+        let r_rename = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method(Method::POST)
+                    .uri("/api/drives/internal/rename")
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(
+                        r#"{"path":"readme.txt","new_name":"hacked.txt"}"#,
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(r_rename.status(), StatusCode::FORBIDDEN);
+
+        let r_del = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method(Method::POST)
+                    .uri("/api/drives/internal/delete")
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(r#"{"path":"readme.txt"}"#))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(r_del.status(), StatusCode::FORBIDDEN);
+        assert!(home_root.join("readme.txt").exists());
     }
 }

@@ -12,7 +12,7 @@ mod tray;
 
 use auth::AuthManager;
 use clap::{Parser, Subcommand};
-use config::{AppConfig, DriveConfig, config_path, load_app_config, resolve_drive};
+use config::{AppConfig, DriveConfig, DriveKind, config_path, load_app_config, resolve_drive};
 use controller::{
     ActionResult, DriveState, DriveStatus, get_status, power_off, power_on, request_cancel,
     toggle_drive,
@@ -147,6 +147,25 @@ enum Commands {
 }
 
 fn print_status_human(status: &DriveStatus) {
+    if status.kind == DriveKind::Internal {
+        let mode = if status.read_only { "Read-Only" } else { "Read/Write" };
+        let icon = if status.state == DriveState::Mounted {
+            format!("🟢 Internal Storage ({mode})")
+        } else {
+            "⚪ Internal Path Unavailable".to_string()
+        };
+        println!("{} [{}]: {}", status.name, status.drive_id, icon);
+        println!("  Mountpoint: {}", status.mountpoint);
+        if let (Some(used), Some(free), Some(total)) =
+            (status.used_gb, status.free_gb, status.total_gb)
+        {
+            println!(
+                "  Space:      {used:.1} GB used / {free:.1} GB free ({total:.1} GB total)"
+            );
+        }
+        return;
+    }
+
     let icon = match status.state {
         DriveState::Mounted => "🟢 ON & Mounted",
         DriveState::Unlocked => "🟡 ON (Unlocked, Not Mounted)",
@@ -199,7 +218,12 @@ fn select_targets(
     all_flag: bool,
 ) -> Result<Vec<DriveConfig>, String> {
     if all_flag {
-        Ok(app_cfg.drives.clone())
+        Ok(app_cfg
+            .drives
+            .iter()
+            .filter(|d| !d.is_internal())
+            .cloned()
+            .collect())
     } else {
         Ok(vec![resolve_drive(app_cfg, drive_arg)?])
     }
@@ -336,8 +360,11 @@ async fn main() -> ExitCode {
                         json!({
                             "id": d.id,
                             "name": d.name,
-                            "mountpoint": d.mountpoint,
-                            "usb3_port": d.usb3_port,
+                            "kind": d.kind,
+                            "read_only": d.read_only,
+                            "show_in_tray": d.is_shown_in_tray(),
+                            "mountpoint": d.expanded_mountpoint(),
+                            "usb3_port": if d.is_internal() { serde_json::Value::Null } else { json!(d.usb3_port) },
                         })
                     })
                     .collect();
@@ -347,10 +374,20 @@ async fn main() -> ExitCode {
                 );
             } else {
                 for d in &app_cfg.drives {
-                    println!(
-                        "{:<14}  {}  ({}, port {})",
-                        d.id, d.name, d.mountpoint, d.usb3_port
-                    );
+                    if d.is_internal() {
+                        let mode = if d.read_only { "read-only" } else { "read/write" };
+                        println!(
+                            "{:<14}  {}  ({}, internal, {mode})",
+                            d.id,
+                            d.name,
+                            d.expanded_mountpoint()
+                        );
+                    } else {
+                        println!(
+                            "{:<14}  {}  ({}, port {})",
+                            d.id, d.name, d.mountpoint, d.usb3_port
+                        );
+                    }
                 }
             }
             ExitCode::SUCCESS

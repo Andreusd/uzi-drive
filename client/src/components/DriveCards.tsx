@@ -1,7 +1,9 @@
 import {
   AlertTriangle,
+  Eye,
   FolderOpen,
   HardDrive,
+  Laptop,
   Loader2,
   Lock,
   Power,
@@ -29,17 +31,21 @@ export default function DriveCards({
   onPowerOff,
   onCancel,
 }: DriveCardsProps) {
+  const gridCols = drives.length >= 3 ? 'grid-cols-1 md:grid-cols-2 lg:grid-cols-3' : 'grid-cols-1 md:grid-cols-2';
+
   return (
-    <section className="grid grid-cols-1 md:grid-cols-2 gap-4">
+    <section className={`grid ${gridCols} gap-4`}>
       {drives.map((drive) => {
         const isSelected = selectedDriveId === drive.drive_id;
+        const isInternal = drive.kind === 'internal';
+        const isReadOnly = Boolean(drive.read_only);
         const op = drive.operation;
         const isWaitingBusy = op?.action === 'waiting_busy';
         const isTransitioning = Boolean(op && !isWaitingBusy) || Boolean(pendingActions[drive.drive_id]);
         const isMounted = drive.state === 'mounted';
         const isLocked = drive.state === 'locked' || drive.state === 'unlocked';
         const isStale = drive.state === 'stale';
-        const isOff = drive.state === 'off' || drive.state === 'disconnected';
+        const isOff = !isInternal && (drive.state === 'off' || drive.state === 'disconnected');
 
         const usedPct =
           drive.total_gb && drive.used_gb !== null
@@ -50,7 +56,17 @@ export default function DriveCards({
         let badgeDot = 'bg-neutral-500';
         let badgeText = drive.state === 'disconnected' ? 'Unplugged' : 'OFF';
 
-        if (isWaitingBusy) {
+        if (isInternal) {
+          if (isMounted) {
+            badgeClass = 'bg-sky-500/15 text-sky-300 border-sky-500/30';
+            badgeDot = 'bg-sky-400';
+            badgeText = 'Internal';
+          } else {
+            badgeClass = 'bg-red-500/15 text-red-300 border-red-500/30';
+            badgeDot = 'bg-red-400';
+            badgeText = 'Unavailable';
+          }
+        } else if (isWaitingBusy) {
           badgeClass = 'bg-amber-500/15 text-amber-300 border-amber-500/30';
           badgeDot = 'bg-amber-400 animate-pulse';
           badgeText = 'Waiting (Busy)';
@@ -87,16 +103,20 @@ export default function DriveCards({
               <div className="flex items-center gap-3.5 min-w-0">
                 <div
                   className={`flex h-11 w-11 shrink-0 items-center justify-center rounded-xl border transition-colors ${
-                    isMounted
-                      ? 'bg-emerald-500/10 border-emerald-500/30 text-emerald-400'
-                      : isTransitioning || isWaitingBusy
-                        ? 'bg-sky-500/10 border-sky-500/30 text-sky-400'
-                        : isLocked
-                          ? 'bg-amber-500/10 border-amber-500/30 text-amber-400'
-                          : 'bg-neutral-800/80 border-neutral-700/60 text-neutral-500'
+                    isInternal
+                      ? 'bg-sky-500/10 border-sky-500/30 text-sky-400'
+                      : isMounted
+                        ? 'bg-emerald-500/10 border-emerald-500/30 text-emerald-400'
+                        : isTransitioning || isWaitingBusy
+                          ? 'bg-sky-500/10 border-sky-500/30 text-sky-400'
+                          : isLocked
+                            ? 'bg-amber-500/10 border-amber-500/30 text-amber-400'
+                            : 'bg-neutral-800/80 border-neutral-700/60 text-neutral-500'
                   }`}
                 >
-                  {isTransitioning ? (
+                  {isInternal ? (
+                    <Laptop className="h-5 w-5" />
+                  ) : isTransitioning ? (
                     <Loader2 className="h-5 w-5 animate-spin" />
                   ) : isLocked ? (
                     <Lock className="h-5 w-5" />
@@ -118,14 +138,26 @@ export default function DriveCards({
                     </span>
                   </div>
                   <p className="mt-0.5 text-xs text-neutral-400 truncate font-mono">
-                    {isMounted ? drive.mountpoint : `ID: ${drive.drive_id} • USB port ${drive.port_disabled ? 'disabled' : 'enabled'}`}
+                    {isMounted || isInternal
+                      ? drive.mountpoint
+                      : `ID: ${drive.drive_id} • USB port ${drive.port_disabled ? 'disabled' : 'enabled'}`}
                   </p>
                 </div>
               </div>
 
-              {/* Action Buttons */}
+              {/* Action Buttons (external drives only; read-only pill for internal) */}
               <div className="flex items-center gap-2 shrink-0" onClick={(e) => e.stopPropagation()}>
-                {isWaitingBusy ? (
+                {isInternal ? (
+                  isReadOnly ? (
+                    <span
+                      className="inline-flex items-center gap-1.5 rounded-xl bg-neutral-800/80 border border-neutral-700/80 px-2.5 py-1.5 text-[11px] font-medium text-neutral-300"
+                      title="Read-only access"
+                    >
+                      <Eye className="h-3.5 w-3.5 text-sky-400" />
+                      Read-only
+                    </span>
+                  ) : null
+                ) : isWaitingBusy ? (
                   <button
                     type="button"
                     onClick={() => onCancel(drive)}

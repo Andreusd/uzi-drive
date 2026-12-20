@@ -8,6 +8,7 @@ use crate::controller::{
 use crate::keyring::{has_passphrase, prompt_passphrase_gui, store_passphrase};
 use futures_util::StreamExt;
 use std::collections::{BTreeSet, HashMap};
+use std::io::Write;
 use std::path::PathBuf;
 use std::process::{Command, Stdio};
 use std::sync::{Arc, Mutex as StdMutex};
@@ -28,9 +29,12 @@ const ID_SEP_FOOTER: i32 = 9000;
 const ID_UTIL_WEB: i32 = 9005;
 const ID_UTIL_PIN: i32 = 9006;
 const ID_UTIL_RESET_PIN: i32 = 9007;
+const ID_SEP_UTIL: i32 = 9009;
 const ID_UTIL_LOGS: i32 = 9010;
 const ID_UTIL_CFG: i32 = 9011;
-const ID_UTIL_RESTART: i32 = 9012;
+const ID_UTIL_AUTOSTART: i32 = 9012;
+const ID_UTIL_RESTART: i32 = 9013;
+const ID_UTIL_STOP: i32 = 9014;
 
 const OFF_SEP: i32 = 0;
 const OFF_DRIVE: i32 = 5;
@@ -54,10 +58,13 @@ enum TrayAction {
     OpenMountpoint(String),
     SavePassword(DriveConfig),
     OpenWebUi,
+    CopyPin,
     ResetPin,
     OpenLogs,
     OpenConfig,
+    ToggleAutostart,
     RestartService,
+    StopService,
 }
 
 #[derive(Clone)]
@@ -66,6 +73,7 @@ struct MenuItemSpec {
     is_separator: bool,
     label: String,
     enabled: bool,
+    toggle_checked: Option<bool>,
 }
 
 struct TrayShared {
@@ -78,6 +86,7 @@ struct TrayShared {
     tls_enabled: bool,
     require_pin: bool,
     current_pin: String,
+    autostart_enabled: bool,
     revision: u32,
     menu_items: Vec<MenuItemSpec>,
     callbacks: HashMap<i32, TrayAction>,
@@ -101,6 +110,7 @@ impl TrayShared {
             tls_enabled,
             require_pin,
             current_pin,
+            autostart_enabled: is_linux_autostart_enabled(),
             revision: 1,
             menu_items: Vec::new(),
             callbacks: HashMap::new(),
@@ -126,6 +136,7 @@ impl TrayShared {
                 is_separator,
                 label,
                 enabled,
+                toggle_checked: None,
             });
         };
 
@@ -138,8 +149,14 @@ impl TrayShared {
             None,
         );
 
-        // 2. Per-drive sections
-        for (idx, drv) in self.app_cfg.drives.iter().enumerate() {
+        // 2. Per-drive sections (only drives configured to appear in the system tray)
+        for (idx, drv) in self
+            .app_cfg
+            .drives
+            .iter()
+            .filter(|d| d.is_shown_in_tray())
+            .enumerate()
+        {
             let base = (idx as i32 + 1) * 100;
             let st = self.last_statuses.get(&drv.id);
             let op = st.and_then(|s| s.operation.as_ref());
@@ -286,7 +303,7 @@ impl TrayShared {
             }
         }
 
-        // 3. Utility footer
+        // 3. Web UI & Pairing section
         add(ID_SEP_FOOTER, true, String::new(), true, None);
         add(
             ID_UTIL_WEB,
@@ -299,9 +316,9 @@ impl TrayShared {
             add(
                 ID_UTIL_PIN,
                 false,
-                format!("🔑 Pairing PIN: {}", self.current_pin),
-                false,
-                None,
+                format!("🔑 Pairing PIN: {} (Copy)", self.current_pin),
+                true,
+                Some(TrayAction::CopyPin),
             );
             add(
                 ID_UTIL_RESET_PIN,
@@ -311,6 +328,9 @@ impl TrayShared {
                 Some(TrayAction::ResetPin),
             );
         }
+
+        // 4. Utility & Service footer
+        add(ID_SEP_UTIL, true, String::new(), true, None);
         add(
             ID_UTIL_LOGS,
             false,
@@ -326,12 +346,29 @@ impl TrayShared {
             Some(TrayAction::OpenConfig),
         );
         add(
+            ID_UTIL_AUTOSTART,
+            false,
+            "🚀 Start with Linux".to_string(),
+            true,
+            Some(TrayAction::ToggleAutostart),
+        );
+        add(
             ID_UTIL_RESTART,
             false,
             "🔄 Restart Service".to_string(),
             true,
             Some(TrayAction::RestartService),
         );
+        add(
+            ID_UTIL_STOP,
+            false,
+            "⏹️ Stop Service".to_string(),
+            true,
+            Some(TrayAction::StopService),
+        );
+        if let Some(it) = items.iter_mut().find(|m| m.id == ID_UTIL_AUTOSTART) {
+            it.toggle_checked = Some(self.autostart_enabled);
+        }
 
         self.menu_items = items;
         self.callbacks = callbacks;
@@ -352,6 +389,16 @@ fn item_props_map(spec: &MenuItemSpec) -> HashMap<String, OwnedValue> {
         );
         map.insert("enabled".to_string(), OwnedValue::from(spec.enabled));
         map.insert("visible".to_string(), OwnedValue::from(true));
+        if let Some(checked) = spec.toggle_checked {
+            map.insert(
+                "toggle-type".to_string(),
+                OwnedValue::from(zbus::zvariant::Str::from("checkmark")),
+            );
+            map.insert(
+                "toggle-state".to_string(),
+                OwnedValue::from(if checked { 1i32 } else { 0i32 }),
+            );
+        }
     }
     map
 }
@@ -525,7 +572,17 @@ impl DBusMenu {
         OwnedValue::from(zbus::zvariant::Str::from(""))
     }
 
-    fn about_to_show(&self, _id: i32) -> bool {
+    fn about_to_show(&self, id: i32) -> bool {
+        if id == 0 {
+            let live = is_linux_autostart_enabled();
+            let mut guard = self.shared.lock().unwrap();
+            if guard.autostart_enabled != live {
+                guard.autostart_enabled = live;
+                guard.revision = guard.revision.wrapping_add(1).max(1);
+                guard.rebuild_menu();
+                return true;
+            }
+        }
         false
     }
 
@@ -547,6 +604,65 @@ impl DBusMenu {
 }
 
 // --- Tray Helpers ---
+
+fn is_linux_autostart_enabled() -> bool {
+    Command::new("systemctl")
+        .args(["--user", "is-enabled", "uzidrive.service"])
+        .output()
+        .map(|o| o.status.success())
+        .unwrap_or(false)
+}
+
+fn set_linux_autostart(enable: bool) -> bool {
+    let action = if enable { "enable" } else { "disable" };
+    let _ = Command::new("systemctl")
+        .args(["--user", action, "uzidrive.service"])
+        .status();
+    is_linux_autostart_enabled()
+}
+
+fn copy_to_clipboard(text: &str) -> bool {
+    let candidates: &[(&str, &[&str])] = &[
+        ("wl-copy", &[]),
+        ("xclip", &["-selection", "clipboard"]),
+        ("xsel", &["--clipboard", "--input"]),
+    ];
+    for (bin, args) in candidates {
+        if let Ok(mut child) = Command::new(bin)
+            .args(*args)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+        {
+            if let Some(mut stdin) = child.stdin.take() {
+                if stdin.write_all(text.as_bytes()).is_ok() {
+                    drop(stdin);
+                    if child.wait().map(|s| s.success()).unwrap_or(false) {
+                        return true;
+                    }
+                }
+            }
+        }
+    }
+    false
+}
+
+fn notify_clipboard_pin(pin: &str) {
+    let _ = Command::new("notify-send")
+        .args([
+            "-a",
+            "UziDrive",
+            "-i",
+            "uzidrive-on",
+            "UziDrive Pairing PIN",
+            &format!("PIN {pin} copied to clipboard"),
+        ])
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn();
+}
 
 fn pick_aggregate_icon_and_title(statuses: &[DriveStatus]) -> (&'static str, String) {
     if let Some(s) = statuses.iter().find(|s| s.operation.is_some()) {
@@ -679,7 +795,15 @@ async fn register_tray(conn: &Connection) {
 }
 
 async fn refresh_keyring_cache(shared: &Arc<StdMutex<TrayShared>>) {
-    let drives: Vec<DriveConfig> = shared.lock().unwrap().app_cfg.drives.clone();
+    let drives: Vec<DriveConfig> = shared
+        .lock()
+        .unwrap()
+        .app_cfg
+        .drives
+        .iter()
+        .filter(|d| d.is_shown_in_tray() && !d.is_internal())
+        .cloned()
+        .collect();
     let mut results = Vec::with_capacity(drives.len());
     for drv in drives {
         let saved = has_passphrase(&drv.crypto_uuid).await;
@@ -767,15 +891,25 @@ async fn refresh_tray_state(
         String::new()
     };
 
-    let drives: Vec<DriveConfig> = shared.lock().unwrap().app_cfg.drives.clone();
+    let drives: Vec<DriveConfig> = shared
+        .lock()
+        .unwrap()
+        .app_cfg
+        .drives
+        .iter()
+        .filter(|d| d.is_shown_in_tray())
+        .cloned()
+        .collect();
     let mut statuses = Vec::with_capacity(drives.len());
     let mut drive_sigs = Vec::with_capacity(drives.len());
 
     for drv in &drives {
-        let missing_kr = !shared.lock().unwrap().keyring_saved.contains_key(&drv.id);
-        if missing_kr {
-            let saved = has_passphrase(&drv.crypto_uuid).await;
-            shared.lock().unwrap().keyring_saved.insert(drv.id.clone(), saved);
+        if !drv.is_internal() {
+            let missing_kr = !shared.lock().unwrap().keyring_saved.contains_key(&drv.id);
+            if missing_kr {
+                let saved = has_passphrase(&drv.crypto_uuid).await;
+                shared.lock().unwrap().keyring_saved.insert(drv.id.clone(), saved);
+            }
         }
         let st = get_status(drv, false).await;
         let kr = shared
@@ -1114,6 +1248,13 @@ pub async fn run_tray_loop(
                         }
                     }
                 }
+                TrayAction::CopyPin => {
+                    let pin = action_shared.lock().unwrap().current_pin.clone();
+                    if !pin.is_empty() && copy_to_clipboard(&pin) {
+                        info!("Copied UziDrive Pairing PIN to clipboard");
+                        notify_clipboard_pin(&pin);
+                    }
+                }
                 TrayAction::OpenLogs => open_terminal_logs(),
                 TrayAction::OpenConfig => {
                     let _ = load_app_config();
@@ -1122,9 +1263,22 @@ pub async fn run_tray_loop(
                         open_url_or_path(&p.to_string_lossy());
                     }
                 }
+                TrayAction::ToggleAutostart => {
+                    let target = !action_shared.lock().unwrap().autostart_enabled;
+                    let new_val = set_linux_autostart(target);
+                    action_shared.lock().unwrap().autostart_enabled = new_val;
+                    action_wake.notify_one();
+                }
                 TrayAction::RestartService => {
                     let _ = Command::new("systemctl")
                         .args(["--user", "restart", "uzidrive.service"])
+                        .stdout(Stdio::null())
+                        .stderr(Stdio::null())
+                        .spawn();
+                }
+                TrayAction::StopService => {
+                    let _ = Command::new("systemctl")
+                        .args(["--user", "stop", "uzidrive.service"])
                         .stdout(Stdio::null())
                         .stderr(Stdio::null())
                         .spawn();
@@ -1167,6 +1321,14 @@ mod tests {
                     name: "Drive 2".into(),
                     ..Default::default()
                 },
+                DriveConfig {
+                    id: "internal".into(),
+                    name: "Internal Storage".into(),
+                    kind: crate::config::DriveKind::Internal,
+                    read_only: true,
+                    mountpoint: "~".into(),
+                    ..Default::default()
+                },
             ],
             ..Default::default()
         };
@@ -1177,6 +1339,8 @@ mod tests {
                 state: DriveState::Mounted,
                 drive_id: "d1".into(),
                 name: "Drive 1".into(),
+                kind: crate::config::DriveKind::External,
+                read_only: false,
                 mountpoint: "/mnt/D1".into(),
                 disk_device: Some("/dev/sda".into()),
                 crypto_device: Some("/dev/sda2".into()),
@@ -1196,6 +1360,8 @@ mod tests {
                 state: DriveState::Off,
                 drive_id: "d2".into(),
                 name: "Drive 2".into(),
+                kind: crate::config::DriveKind::External,
+                read_only: false,
                 mountpoint: "/mnt/D2".into(),
                 disk_device: None,
                 crypto_device: None,
@@ -1214,6 +1380,13 @@ mod tests {
         let ids: Vec<i32> = shared.menu_items.iter().map(|m| m.id).collect();
         let uniq: HashSet<i32> = ids.iter().copied().collect();
         assert_eq!(ids.len(), uniq.len(), "Menu item IDs must be unique");
+        assert!(
+            !shared
+                .menu_items
+                .iter()
+                .any(|m| m.label.contains("Internal Storage")),
+            "Internal drives must be omitted from the tray menu by default"
+        );
 
         // Ensure every item serializes to valid D-Bus variant without panicking
         for item in &shared.menu_items {
