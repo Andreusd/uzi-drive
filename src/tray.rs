@@ -26,6 +26,7 @@ const POLL_IDLE_SEC: u64 = 15;
 // Fixed non-overlapping DBusMenu item IDs (prevents GNOME AppIndicator separator collision)
 const ID_APP_HEADER: i32 = 10;
 const ID_SEP_FOOTER: i32 = 9000;
+const ID_UTIL_WEB_TOGGLE: i32 = 9004;
 const ID_UTIL_WEB: i32 = 9005;
 const ID_UTIL_PIN: i32 = 9006;
 const ID_UTIL_RESET_PIN: i32 = 9007;
@@ -57,6 +58,7 @@ enum TrayAction {
     Cancel(DriveConfig),
     OpenMountpoint(String),
     SavePassword(DriveConfig),
+    ToggleWeb,
     OpenWebUi,
     CopyPin,
     ResetPin,
@@ -83,6 +85,8 @@ struct TrayShared {
     icon_name: String,
     title: String,
     icons_dir: String,
+    web_toggleable: bool,
+    web_enabled: bool,
     tls_enabled: bool,
     require_pin: bool,
     current_pin: String,
@@ -96,6 +100,8 @@ impl TrayShared {
     fn new(
         app_cfg: AppConfig,
         icons_dir: String,
+        web_toggleable: bool,
+        web_enabled: bool,
         tls_enabled: bool,
         require_pin: bool,
         current_pin: String,
@@ -107,6 +113,8 @@ impl TrayShared {
             icon_name: "uzidrive-off".to_string(),
             title: "UziDrive: Checking...".to_string(),
             icons_dir,
+            web_toggleable,
+            web_enabled,
             tls_enabled,
             require_pin,
             current_pin,
@@ -305,28 +313,39 @@ impl TrayShared {
 
         // 3. Web UI & Pairing section
         add(ID_SEP_FOOTER, true, String::new(), true, None);
-        add(
-            ID_UTIL_WEB,
-            false,
-            "🌐 Open UziDrive Web".to_string(),
-            true,
-            Some(TrayAction::OpenWebUi),
-        );
-        if self.require_pin && !self.current_pin.is_empty() {
+        if self.web_toggleable {
             add(
-                ID_UTIL_PIN,
+                ID_UTIL_WEB_TOGGLE,
                 false,
-                format!("🔑 Pairing PIN: {} (Copy)", self.current_pin),
+                "🌐 Web Interface".to_string(),
                 true,
-                Some(TrayAction::CopyPin),
+                Some(TrayAction::ToggleWeb),
             );
+        }
+        if self.web_enabled {
             add(
-                ID_UTIL_RESET_PIN,
+                ID_UTIL_WEB,
                 false,
-                "♻️ Reset Pairing PIN".to_string(),
+                "↗️ Open UziDrive Web".to_string(),
                 true,
-                Some(TrayAction::ResetPin),
+                Some(TrayAction::OpenWebUi),
             );
+            if self.require_pin && !self.current_pin.is_empty() {
+                add(
+                    ID_UTIL_PIN,
+                    false,
+                    format!("🔑 Pairing PIN: {} (Copy)", self.current_pin),
+                    true,
+                    Some(TrayAction::CopyPin),
+                );
+                add(
+                    ID_UTIL_RESET_PIN,
+                    false,
+                    "♻️ Reset Pairing PIN".to_string(),
+                    true,
+                    Some(TrayAction::ResetPin),
+                );
+            }
         }
 
         // 4. Utility & Service footer
@@ -366,6 +385,9 @@ impl TrayShared {
             true,
             Some(TrayAction::StopService),
         );
+        if let Some(it) = items.iter_mut().find(|m| m.id == ID_UTIL_WEB_TOGGLE) {
+            it.toggle_checked = Some(self.web_enabled);
+        }
         if let Some(it) = items.iter_mut().find(|m| m.id == ID_UTIL_AUTOSTART) {
             it.toggle_checked = Some(self.autostart_enabled);
         }
@@ -465,7 +487,9 @@ impl StatusNotifierItem {
     }
 
     fn activate(&self, _x: i32, _y: i32) {
-        let _ = self.action_tx.send(TrayAction::OpenWebUi);
+        if self.shared.lock().unwrap().web_enabled {
+            let _ = self.action_tx.send(TrayAction::OpenWebUi);
+        }
     }
 
     fn secondary_activate(&self, _x: i32, _y: i32) {}
@@ -758,6 +782,7 @@ fn desired_poll_interval(statuses: &[DriveStatus]) -> Duration {
 }
 
 type StateSignature = (
+    bool,
     String,
     Vec<(
         String,
@@ -937,7 +962,8 @@ async fn refresh_tray_state(
         statuses.push(st);
     }
 
-    let sig: StateSignature = (current_pin.clone(), drive_sigs);
+    let web_enabled = shared.lock().unwrap().web_enabled;
+    let sig: StateSignature = (web_enabled, current_pin.clone(), drive_sigs);
     let (new_icon, new_title) = pick_aggregate_icon_and_title(&statuses);
     let poll_interval = desired_poll_interval(&statuses);
 
@@ -994,6 +1020,7 @@ async fn refresh_tray_state(
 pub async fn run_tray_loop(
     external_notify: Option<Arc<Notify>>,
     auth: Option<Arc<AuthManager>>,
+    web_ctrl: Option<Arc<crate::server::WebServerController>>,
     tls_enabled: bool,
     require_pin: bool,
 ) -> Result<(), String> {
@@ -1007,9 +1034,16 @@ pub async fn run_tray_loop(
         .into_owned();
     let app_cfg = load_app_config();
     let initial_pin = auth.as_ref().map(|a| a.pin()).unwrap_or_default();
+    let web_toggleable = web_ctrl.is_some();
+    let initial_web_enabled = match &web_ctrl {
+        Some(ctrl) => ctrl.is_running().await,
+        None => app_cfg.web_enabled,
+    };
     let shared = Arc::new(StdMutex::new(TrayShared::new(
         app_cfg,
         icons_dir,
+        web_toggleable,
+        initial_web_enabled,
         tls_enabled,
         require_pin,
         initial_pin,
@@ -1211,6 +1245,17 @@ pub async fn run_tray_loop(
                         }
                     });
                 }
+                TrayAction::ToggleWeb => {
+                    if let Some(ref ctrl) = web_ctrl {
+                        match ctrl.toggle().await {
+                            Ok(now_enabled) => {
+                                action_shared.lock().unwrap().web_enabled = now_enabled;
+                                action_wake.notify_one();
+                            }
+                            Err(e) => warn!("Failed toggling UziDrive Web UI: {e}"),
+                        }
+                    }
+                }
                 TrayAction::OpenWebUi => {
                     let (port, tls) = {
                         let g = action_shared.lock().unwrap();
@@ -1332,7 +1377,7 @@ mod tests {
             ],
             ..Default::default()
         };
-        let mut shared = TrayShared::new(cfg, "/tmp".into(), true, true, "123456".into());
+        let mut shared = TrayShared::new(cfg, "/tmp".into(), true, true, true, true, "123456".into());
         shared.last_statuses.insert(
             "d1".into(),
             DriveStatus {

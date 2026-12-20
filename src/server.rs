@@ -36,7 +36,7 @@ use tokio_rustls::TlsAcceptor;
 use tokio_util::io::ReaderStream;
 use tower_http::cors::{Any, CorsLayer};
 use tower_http::services::{ServeDir, ServeFile};
-use tracing::{debug, error, info, warn};
+use tracing::{debug, info, warn};
 
 #[derive(Clone)]
 pub struct AppState {
@@ -883,6 +883,138 @@ async fn redirect_http_to_https(mut stream: TcpStream, port: u16) {
     let _ = stream.shutdown().await;
 }
 
+pub struct WebServerController {
+    addr: SocketAddr,
+    bind_host: String,
+    bind_port: u16,
+    tls_enabled: bool,
+    require_pin: bool,
+    app: Router,
+    acceptor: Option<TlsAcceptor>,
+    running: tokio::sync::Mutex<Option<(tokio::sync::watch::Sender<bool>, tokio::task::JoinHandle<()>)>>,
+}
+
+impl WebServerController {
+    pub async fn is_running(&self) -> bool {
+        self.running.lock().await.is_some()
+    }
+
+    pub async fn start_listener(&self) -> Result<(), String> {
+        let mut guard = self.running.lock().await;
+        if guard.is_some() {
+            return Ok(());
+        }
+        let listener = tokio::net::TcpListener::bind(self.addr)
+            .await
+            .map_err(|e| format!("Failed to bind {}: {e}", self.addr))?;
+
+        let lan_ip = get_lan_ip();
+        let scheme = if self.tls_enabled { "https" } else { "http" };
+        info!(
+            "Starting UziDrive Web (Rust) on {scheme}://{}:{} (LAN: {scheme}://{lan_ip}:{}, TLS={}, PIN={})",
+            self.bind_host, self.bind_port, self.bind_port, self.tls_enabled, self.require_pin
+        );
+
+        let (tx, mut rx) = tokio::sync::watch::channel(false);
+        let app = self.app.clone();
+        let acceptor = self.acceptor.clone();
+        let bind_port = self.bind_port;
+
+        let task = if let Some(acceptor) = acceptor {
+            tokio::spawn(async move {
+                loop {
+                    tokio::select! {
+                        _ = rx.changed() => break,
+                        accept_res = listener.accept() => {
+                            let (stream, peer) = match accept_res {
+                                Ok(pair) => pair,
+                                Err(e) => {
+                                    warn!("TCP accept error: {}", e);
+                                    tokio::time::sleep(Duration::from_millis(50)).await;
+                                    continue;
+                                }
+                            };
+                            let _ = stream.set_nodelay(true);
+                            let acceptor_c = acceptor.clone();
+                            let router_c = app.clone();
+                            tokio::spawn(async move {
+                                let mut first = [0u8; 1];
+                                match tokio::time::timeout(Duration::from_secs(5), stream.peek(&mut first)).await {
+                                    Ok(Ok(1)) if first[0] != 0x16 => {
+                                        redirect_http_to_https(stream, bind_port).await;
+                                        return;
+                                    }
+                                    Ok(Ok(1)) => {}
+                                    _ => return,
+                                }
+                                let tls_stream = match tokio::time::timeout(
+                                    Duration::from_secs(10),
+                                    acceptor_c.accept(stream),
+                                )
+                                .await
+                                {
+                                    Ok(Ok(s)) => s,
+                                    Ok(Err(e)) => {
+                                        debug!("TLS handshake error from {peer}: {e}");
+                                        return;
+                                    }
+                                    Err(_) => {
+                                        debug!("TLS handshake timed out from {peer}");
+                                        return;
+                                    }
+                                };
+                                let io = TokioIo::new(tls_stream);
+                                let service = TowerToHyperService::new(router_c);
+                                if let Err(e) = AutoServerBuilder::new(TokioExecutor::new())
+                                    .serve_connection_with_upgrades(io, service)
+                                    .await
+                                {
+                                    debug!("HTTPS connection error from {peer}: {e}");
+                                }
+                            });
+                        }
+                    }
+                }
+            })
+        } else {
+            tokio::spawn(async move {
+                let _ = axum::serve(listener, app)
+                    .with_graceful_shutdown(async move {
+                        let _ = rx.changed().await;
+                    })
+                    .await;
+            })
+        };
+
+        *guard = Some((tx, task));
+        Ok(())
+    }
+
+    pub async fn stop_listener(&self) {
+        if let Some((tx, task)) = self.running.lock().await.take() {
+            let _ = tx.send(true);
+            let _ = tokio::time::timeout(Duration::from_secs(2), task).await;
+            info!("UziDrive Web UI server stopped");
+        }
+    }
+
+    pub async fn toggle(&self) -> Result<bool, String> {
+        let now_enabled = if self.is_running().await {
+            self.stop_listener().await;
+            false
+        } else {
+            self.start_listener().await?;
+            true
+        };
+        let mut cfg = load_app_config();
+        cfg.web_enabled = now_enabled;
+        if let Err(e) = crate::config::save_app_config_to(&cfg, &crate::config::config_path()) {
+            warn!("Failed saving web_enabled to config.json: {e}");
+        }
+        Ok(now_enabled)
+    }
+}
+
 pub async fn run_server(
     host: Option<String>,
     port: Option<u16>,
@@ -895,6 +1027,7 @@ pub async fn run_server(
     let bind_port = port.unwrap_or(cfg.web_port);
     let tls_enabled = cfg.tls && !no_tls;
     let require_pin = cfg.require_pin && !no_pin;
+    let web_enabled = cfg.web_enabled;
 
     let auth = Arc::new(AuthManager::load_or_create()?);
     if require_pin {
@@ -902,115 +1035,61 @@ pub async fn run_server(
     }
 
     let tray_notify = if enable_tray {
-        let notify = Arc::new(Notify::new());
-        let notify_c = notify.clone();
-        let auth_c = auth.clone();
-        tokio::spawn(async move {
-            if let Err(e) =
-                crate::tray::run_tray_loop(Some(notify_c), Some(auth_c), tls_enabled, require_pin)
-                    .await
-            {
-                warn!("System tray stopped: {}", e);
-            }
-        });
-        Some(notify)
+        Some(Arc::new(Notify::new()))
     } else {
         None
     };
 
-    let state = AppState::new(auth, tls_enabled, require_pin, tray_notify);
+    let state = AppState::new(auth.clone(), tls_enabled, require_pin, tray_notify.clone());
     let app = create_router(state);
 
     let addr: SocketAddr = format!("{bind_host}:{bind_port}")
         .parse()
         .map_err(|e| format!("Invalid bind address {bind_host}:{bind_port}: {e}"))?;
 
-    let listener = tokio::net::TcpListener::bind(addr)
-        .await
-        .map_err(|e| format!("Failed to bind {addr}: {e}"))?;
+    let acceptor = if tls_enabled {
+        Some(TlsAcceptor::from(load_or_generate_tls_config()?))
+    } else {
+        None
+    };
 
-    let lan_ip = get_lan_ip();
-    let scheme = if tls_enabled { "https" } else { "http" };
-    info!(
-        "Starting UziDrive Web (Rust) on {scheme}://{bind_host}:{bind_port} (LAN: {scheme}://{lan_ip}:{bind_port}, TLS={tls_enabled}, PIN={require_pin})"
-    );
+    let web_ctrl = Arc::new(WebServerController {
+        addr,
+        bind_host,
+        bind_port,
+        tls_enabled,
+        require_pin,
+        app,
+        acceptor,
+        running: tokio::sync::Mutex::new(None),
+    });
 
-    if !tls_enabled {
-        return axum::serve(listener, app)
-            .with_graceful_shutdown(shutdown_signal())
+    if web_enabled {
+        web_ctrl.start_listener().await?;
+    } else {
+        info!("UziDrive Web UI disabled (web_enabled=false); toggleable live from tray.");
+    }
+
+    if let Some(notify) = tray_notify {
+        let auth_c = auth.clone();
+        let ctrl_c = web_ctrl.clone();
+        tokio::spawn(async move {
+            if let Err(e) = crate::tray::run_tray_loop(
+                Some(notify),
+                Some(auth_c),
+                Some(ctrl_c),
+                tls_enabled,
+                require_pin,
+            )
             .await
-            .map_err(|e| {
-                error!("Server error: {}", e);
-                e.to_string()
-            });
+            {
+                warn!("System tray stopped: {}", e);
+            }
+        });
     }
 
-    let tls_cfg = load_or_generate_tls_config()?;
-    let acceptor = TlsAcceptor::from(tls_cfg);
-
-    let shutdown = shutdown_signal();
-    tokio::pin!(shutdown);
-
-    loop {
-        tokio::select! {
-            _ = &mut shutdown => {
-                break;
-            }
-            accept_res = listener.accept() => {
-                let (stream, peer) = match accept_res {
-                    Ok(pair) => pair,
-                    Err(e) => {
-                        warn!("TCP accept error: {}", e);
-                        tokio::time::sleep(Duration::from_millis(50)).await;
-                        continue;
-                    }
-                };
-                let _ = stream.set_nodelay(true);
-                let acceptor_c = acceptor.clone();
-                let router_c = app.clone();
-                tokio::spawn(async move {
-                    // Peek first byte: TLS ClientHello always starts with 0x16.
-                    // Redirect plain http:// requests cleanly to https:// on the same port.
-                    let mut first = [0u8; 1];
-                    match tokio::time::timeout(Duration::from_secs(5), stream.peek(&mut first)).await {
-                        Ok(Ok(1)) if first[0] != 0x16 => {
-                            redirect_http_to_https(stream, bind_port).await;
-                            return;
-                        }
-                        Ok(Ok(1)) => {}
-                        _ => return,
-                    }
-
-                    let tls_stream = match tokio::time::timeout(
-                        Duration::from_secs(10),
-                        acceptor_c.accept(stream),
-                    )
-                    .await
-                    {
-                        Ok(Ok(s)) => s,
-                        Ok(Err(e)) => {
-                            debug!("TLS handshake error from {peer}: {e}");
-                            return;
-                        }
-                        Err(_) => {
-                            debug!("TLS handshake timed out from {peer}");
-                            return;
-                        }
-                    };
-
-                    let io = TokioIo::new(tls_stream);
-                    let service = TowerToHyperService::new(router_c);
-                    if let Err(e) = AutoServerBuilder::new(TokioExecutor::new())
-                        .serve_connection_with_upgrades(io, service)
-                        .await
-                    {
-                        debug!("HTTPS connection error from {peer}: {e}");
-                    }
-                });
-            }
-        }
-    }
-
+    shutdown_signal().await;
+    web_ctrl.stop_listener().await;
     Ok(())
 }
 

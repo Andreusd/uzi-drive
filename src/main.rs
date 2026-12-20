@@ -582,7 +582,8 @@ async fn main() -> ExitCode {
         Commands::Tray => {
             init_logging();
             let auth = AuthManager::load_or_create().ok().map(std::sync::Arc::new);
-            if let Err(e) = tray::run_tray_loop(None, auth, app_cfg.tls, app_cfg.require_pin).await
+            if let Err(e) =
+                tray::run_tray_loop(None, auth, None, app_cfg.tls, app_cfg.require_pin).await
             {
                 eprintln!("Tray error: {e}");
                 return ExitCode::from(1);

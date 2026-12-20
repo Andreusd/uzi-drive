@@ -261,6 +261,8 @@ pub struct AppConfig {
     pub version: u32,
     #[serde(default = "default_true")]
     pub notifications: bool,
+    #[serde(default = "default_true")]
+    pub web_enabled: bool,
     #[serde(default = "default_web_host")]
     pub web_host: String,
     #[serde(default = "default_web_port")]
@@ -282,6 +284,7 @@ impl Default for AppConfig {
         Self {
             version: default_version(),
             notifications: true,
+            web_enabled: true,
             web_host: default_web_host(),
             web_port: default_web_port(),
             tls: true,
@@ -341,6 +344,10 @@ pub fn load_app_config_from(path: &Path) -> AppConfig {
             .get("notifications")
             .and_then(|v| v.as_bool())
             .unwrap_or(true);
+        let web_enabled = obj
+            .get("web_enabled")
+            .and_then(|v| v.as_bool())
+            .unwrap_or(true);
         let web_host = obj
             .get("web_host")
             .and_then(|v| v.as_str())
@@ -376,6 +383,7 @@ pub fn load_app_config_from(path: &Path) -> AppConfig {
         return AppConfig {
             version,
             notifications: global_notif,
+            web_enabled,
             web_host,
             web_port,
             tls,
@@ -389,6 +397,7 @@ pub fn load_app_config_from(path: &Path) -> AppConfig {
     AppConfig {
         version: 2,
         notifications: drive.notifications,
+        web_enabled: true,
         web_host: default_web_host(),
         web_port: default_web_port(),
         tls: true,
