@@ -140,12 +140,25 @@ export function searchFiles(
 
 export function getDownloadUrl(driveId: string, path: string): string {
   const params = new URLSearchParams({ path });
+  const tok = getStoredToken();
+  if (tok) params.set('token', tok);
   return `/api/drives/${encodeURIComponent(driveId)}/download?${params}`;
 }
 
 export function getStreamUrl(driveId: string, path: string): string {
   const params = new URLSearchParams({ path });
+  const tok = getStoredToken();
+  if (tok) params.set('token', tok);
   return `/api/drives/${encodeURIComponent(driveId)}/stream?${params}`;
+}
+
+export async function fetchStreamText(driveId: string, path: string): Promise<string> {
+  const res = await fetch(getStreamUrl(driveId, path), {
+    credentials: 'same-origin',
+    headers: authHeaders(),
+  });
+  if (!res.ok) throw new Error(`HTTP ${res.status}`);
+  return res.text();
 }
 
 export function createFolder(driveId: string, path: string, name: string): Promise<{ ok: boolean }> {

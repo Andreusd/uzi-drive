@@ -33,12 +33,14 @@ import {
   formatBytes,
   formatDate,
   getDownloadUrl,
+  getStreamUrl,
   listFiles,
   renameOrMove,
   searchFiles,
   uploadFiles,
 } from '../api';
 import type { DirectoryListing, DriveStatus, FileCategory, FileEntry } from '../types';
+import PhotoViewer from './PhotoViewer';
 import PreviewModal from './PreviewModal';
 
 interface FileExplorerProps {
@@ -85,6 +87,8 @@ export default function FileExplorer({ drive, onPowerOn, onToast }: FileExplorer
   const [searchTruncated, setSearchTruncated] = useState(false);
 
   const [previewEntry, setPreviewEntry] = useState<FileEntry | null>(null);
+  const [photoViewerIndex, setPhotoViewerIndex] = useState<number | null>(null);
+  const [failedThumbs, setFailedThumbs] = useState<Record<string, boolean>>({});
   const [isDragging, setIsDragging] = useState(false);
   const [uploadPct, setUploadPct] = useState<number | null>(null);
   const [uploadCount, setUploadCount] = useState(0);
@@ -112,6 +116,8 @@ export default function FileExplorer({ drive, onPowerOn, onToast }: FileExplorer
     setSearchInput('');
     setSearchResults(null);
     setPreviewEntry(null);
+    setPhotoViewerIndex(null);
+    setFailedThumbs({});
     setError(null);
   }, [driveId]);
 
@@ -241,10 +247,21 @@ export default function FileExplorer({ drive, onPowerOn, onToast }: FileExplorer
     }
   };
 
+  const displayedEntries = searchResults ?? listing?.entries ?? [];
+  const imageEntries = displayedEntries.filter((e) => !e.is_dir && e.category === 'image');
+
   const openEntry = (entry: FileEntry) => {
     if (entry.is_dir) {
       clearSearch();
+      setPhotoViewerIndex(null);
       setCurrentPath(entry.path);
+    } else if (entry.category === 'image') {
+      const idx = imageEntries.findIndex((img) => img.path === entry.path);
+      if (idx >= 0) {
+        setPhotoViewerIndex(idx);
+      } else {
+        setPreviewEntry(entry);
+      }
     } else {
       setPreviewEntry(entry);
     }
@@ -300,11 +317,9 @@ export default function FileExplorer({ drive, onPowerOn, onToast }: FileExplorer
     );
   }
 
-  const displayedEntries = searchResults ?? listing?.entries ?? [];
-
   return (
     <section
-      className="relative rounded-2xl border border-neutral-800/90 bg-neutral-900/55 overflow-hidden"
+      className="relative rounded-2xl border border-neutral-700 bg-neutral-900/90 overflow-hidden"
       onDragEnter={(e) => {
         if (isReadOnly) return;
         e.preventDefault();
@@ -352,7 +367,7 @@ export default function FileExplorer({ drive, onPowerOn, onToast }: FileExplorer
       />
 
       {/* Toolbar */}
-      <div className="flex flex-col gap-3 p-4 border-b border-neutral-800/80 bg-neutral-950/40">
+      <div className="flex flex-col gap-3 p-4 border-b border-neutral-700/80 bg-neutral-950/40">
         {/* Top Row: Breadcrumbs + Primary Write Actions */}
         <div className="flex flex-wrap items-center justify-between gap-3">
           <nav className="flex items-center gap-1 text-sm overflow-x-auto py-0.5 min-w-0">
@@ -671,46 +686,84 @@ export default function FileExplorer({ drive, onPowerOn, onToast }: FileExplorer
         </div>
       ) : (
         <div className="grid grid-cols-2 sm:grid-cols-3 md:grid-cols-4 lg:grid-cols-5 gap-3 p-4">
-          {displayedEntries.map((entry) => (
-            <div
-              key={entry.path}
-              onClick={() => openEntry(entry)}
-              className="group relative flex flex-col justify-between rounded-xl border border-neutral-800/80 bg-neutral-900/70 hover:bg-neutral-800/70 hover:border-neutral-700 p-3.5 cursor-pointer transition-all"
-            >
-              <div className="flex items-start justify-between gap-2 mb-3">
-                <EntryIcon category={entry.category} className="h-8 w-8" />
-                <div
-                  className="flex items-center gap-0.5 opacity-80 sm:opacity-0 sm:group-hover:opacity-100 transition-opacity"
-                  onClick={(e) => e.stopPropagation()}
-                >
-                  <a
-                    href={getDownloadUrl(drive.drive_id, entry.path)}
-                    download={entry.is_dir ? `${entry.name}.zip` : entry.name}
-                    className="rounded p-1 text-neutral-400 hover:text-amber-300 hover:bg-neutral-700"
-                    title="Download"
-                  >
-                    <Download className="h-3.5 w-3.5" />
-                  </a>
-                  {!isReadOnly && (
-                    <button
-                      type="button"
-                      onClick={() => setDeleteTarget(entry)}
-                      className="rounded p-1 text-neutral-400 hover:text-red-300 hover:bg-red-500/20 cursor-pointer"
-                      title="Delete"
+          {displayedEntries.map((entry) => {
+            const showThumb = entry.category === 'image' && !failedThumbs[entry.path];
+            return (
+              <div
+                key={entry.path}
+                onClick={() => openEntry(entry)}
+                className="group relative flex flex-col justify-between rounded-xl border border-neutral-800/80 bg-neutral-900/70 hover:bg-neutral-800/70 hover:border-neutral-700 p-3 cursor-pointer transition-all overflow-hidden"
+              >
+                {showThumb ? (
+                  <div className="relative mb-2.5 aspect-square w-full overflow-hidden rounded-lg bg-neutral-950 border border-neutral-800/70">
+                    <img
+                      src={getStreamUrl(drive.drive_id, entry.path)}
+                      alt={entry.name}
+                      loading="lazy"
+                      onError={() => setFailedThumbs((prev) => ({ ...prev, [entry.path]: true }))}
+                      className="h-full w-full object-cover transition-transform duration-200 group-hover:scale-105"
+                    />
+                    <div
+                      className="absolute top-1.5 right-1.5 flex items-center gap-0.5 rounded-lg bg-black/65 backdrop-blur-sm p-0.5 opacity-90 sm:opacity-0 sm:group-hover:opacity-100 transition-opacity"
+                      onClick={(e) => e.stopPropagation()}
                     >
-                      <Trash2 className="h-3.5 w-3.5" />
-                    </button>
-                  )}
+                      <a
+                        href={getDownloadUrl(drive.drive_id, entry.path)}
+                        download={entry.name}
+                        className="rounded p-1 text-neutral-200 hover:text-amber-300 hover:bg-white/10"
+                        title="Download"
+                      >
+                        <Download className="h-3.5 w-3.5" />
+                      </a>
+                      {!isReadOnly && (
+                        <button
+                          type="button"
+                          onClick={() => setDeleteTarget(entry)}
+                          className="rounded p-1 text-neutral-200 hover:text-red-300 hover:bg-red-500/25 cursor-pointer"
+                          title="Delete"
+                        >
+                          <Trash2 className="h-3.5 w-3.5" />
+                        </button>
+                      )}
+                    </div>
+                  </div>
+                ) : (
+                  <div className="flex items-start justify-between gap-2 mb-3">
+                    <EntryIcon category={entry.category} className="h-8 w-8" />
+                    <div
+                      className="flex items-center gap-0.5 opacity-80 sm:opacity-0 sm:group-hover:opacity-100 transition-opacity"
+                      onClick={(e) => e.stopPropagation()}
+                    >
+                      <a
+                        href={getDownloadUrl(drive.drive_id, entry.path)}
+                        download={entry.is_dir ? `${entry.name}.zip` : entry.name}
+                        className="rounded p-1 text-neutral-400 hover:text-amber-300 hover:bg-neutral-700"
+                        title="Download"
+                      >
+                        <Download className="h-3.5 w-3.5" />
+                      </a>
+                      {!isReadOnly && (
+                        <button
+                          type="button"
+                          onClick={() => setDeleteTarget(entry)}
+                          className="rounded p-1 text-neutral-400 hover:text-red-300 hover:bg-red-500/20 cursor-pointer"
+                          title="Delete"
+                        >
+                          <Trash2 className="h-3.5 w-3.5" />
+                        </button>
+                      )}
+                    </div>
+                  </div>
+                )}
+                <div>
+                  <p className="text-xs font-medium text-neutral-200 line-clamp-2 break-words">{entry.name}</p>
+                  <p className="mt-1 text-[11px] text-neutral-500 font-mono">
+                    {entry.is_dir ? 'Folder' : formatBytes(entry.size)}
+                  </p>
                 </div>
               </div>
-              <div>
-                <p className="text-xs font-medium text-neutral-200 line-clamp-2 break-words">{entry.name}</p>
-                <p className="mt-1 text-[11px] text-neutral-500 font-mono">
-                  {entry.is_dir ? 'Folder' : formatBytes(entry.size)}
-                </p>
-              </div>
-            </div>
-          ))}
+            );
+          })}
         </div>
       )}
 
@@ -727,6 +780,16 @@ export default function FileExplorer({ drive, onPowerOn, onToast }: FileExplorer
               : 'Tip: Drag & drop files anywhere to upload'}
           </span>
         </div>
+      )}
+
+      {/* Full-screen In-App Photo Viewer */}
+      {photoViewerIndex !== null && imageEntries.length > 0 && (
+        <PhotoViewer
+          driveId={drive.drive_id}
+          images={imageEntries}
+          initialIndex={photoViewerIndex}
+          onClose={() => setPhotoViewerIndex(null)}
+        />
       )}
 
       {/* Media/Text Preview Modal */}

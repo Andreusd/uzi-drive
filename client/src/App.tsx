@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useState } from 'react';
-import { Check, Copy, HardDrive, Loader2, Lock, LogOut, RefreshCw, Wifi } from 'lucide-react';
+import { Check, Copy, Loader2, Lock, RefreshCw, Wifi } from 'lucide-react';
 import {
   UnauthorizedError,
   cancelDriveOp,
@@ -28,6 +28,8 @@ export default function App() {
   const [drives, setDrives] = useState<DriveStatus[]>([]);
   const [selectedDriveId, setSelectedDriveId] = useState<string | null>(null);
   const [loading, setLoading] = useState(true);
+  const [connected, setConnected] = useState(true);
+  const [refreshing, setRefreshing] = useState(false);
   const [pendingActions, setPendingActions] = useState<Record<string, boolean>>({});
   const [copiedUrl, setCopiedUrl] = useState(false);
   const [toasts, setToasts] = useState<Toast[]>([]);
@@ -62,10 +64,12 @@ export default function App() {
     }
   }, []);
 
-  const refreshDrives = useCallback(async () => {
+  const refreshDrives = useCallback(async (manual = false) => {
     if (!authenticated) return;
+    if (manual) setRefreshing(true);
     try {
       const data = await fetchDrives();
+      setConnected(true);
       setDrives(data.drives);
       setSelectedDriveId((prev) => {
         if (prev && data.drives.some((d) => d.drive_id === prev)) return prev;
@@ -76,9 +80,12 @@ export default function App() {
     } catch (err) {
       if (err instanceof UnauthorizedError) {
         handleAuthFailure();
+      } else {
+        setConnected(false);
       }
     } finally {
       setLoading(false);
+      if (manual) setRefreshing(false);
     }
   }, [authenticated, handleAuthFailure]);
 
@@ -187,38 +194,65 @@ export default function App() {
   const selectedDrive = drives.find((d) => d.drive_id === selectedDriveId) || null;
   const externalDrives = drives.filter((d) => d.kind !== 'internal');
   const mountedExternalCount = externalDrives.filter((d) => d.state === 'mounted').length;
-  const statusPillText =
+  const statusSummary =
     externalDrives.length > 0
       ? `${mountedExternalCount}/${externalDrives.length} External ON`
       : `${drives.filter((d) => d.state === 'mounted').length}/${drives.length} Online`;
 
+  const hasStale = drives.some((d) => d.state === 'stale');
+  const hasActiveOp = drives.some((d) => Boolean(d.operation));
+  const dotClass = !connected || hasStale
+    ? 'bg-red-500 shadow-[0_0_8px_rgba(239,68,68,0.7)]'
+    : hasActiveOp
+      ? 'bg-amber-400 shadow-[0_0_8px_rgba(245,158,11,0.75)] animate-pulse'
+      : 'bg-emerald-500 shadow-[0_0_8px_rgba(34,197,94,0.7)]';
+  const dotTitle = !connected
+    ? 'Disconnected'
+    : hasStale
+      ? 'Stale mount detected'
+      : hasActiveOp
+        ? 'Drive operation in progress'
+        : 'Connected';
+
+  const brandSub = loading
+    ? 'Connecting…'
+    : !connected
+      ? 'Reconnecting…'
+      : [info?.hostname || info?.lan_ip, statusSummary].filter(Boolean).join(' · ');
+
   return (
     <div className="min-h-screen bg-neutral-950 text-neutral-100 flex flex-col">
-      {/* Top Navbar — matching UziLibrary glassmorphic header */}
-      <header className="sticky top-0 z-40 border-b border-neutral-800/80 bg-neutral-950/85 backdrop-blur-xl">
-        <div className="mx-auto flex max-w-7xl items-center justify-between gap-3 px-4 sm:px-6 h-15">
-          <div className="flex items-center gap-3 min-w-0">
-            <div className="flex h-9 w-9 items-center justify-center rounded-xl bg-gradient-to-br from-amber-500 to-orange-600 text-neutral-950 shadow-md shadow-amber-500/20">
-              <HardDrive className="h-5 w-5" />
-            </div>
+      {/* Top Navbar — unified Uzi suite topbar */}
+      <header className="sticky top-0 z-40 border-b border-neutral-700 bg-neutral-950/95 backdrop-blur-md">
+        <div className="mx-auto flex max-w-7xl items-center justify-between gap-2.5 px-3.5 sm:px-6 pt-[max(10px,env(safe-area-inset-top))] pb-[10px]">
+          <div className="flex items-center gap-2.5 min-w-0">
+            <img
+              src="/favicon.svg"
+              alt="UziDrive"
+              className="h-7 w-7 sm:h-8 sm:w-8 shrink-0 rounded-lg shadow-sm"
+            />
             <div className="min-w-0">
               <div className="flex items-center gap-2">
-                <h1 className="text-base sm:text-lg font-bold tracking-tight text-neutral-100">
+                <h1 className="text-[15px] sm:text-base font-bold tracking-[0.2px] text-neutral-100 leading-tight truncate">
                   UziDrive
                 </h1>
-                <span className="rounded-full bg-neutral-800/90 border border-neutral-700/80 px-2 py-0.5 text-[11px] font-medium text-neutral-300">
-                  {statusPillText}
-                </span>
+                <span
+                  className={`inline-block h-[9px] w-[9px] rounded-full shrink-0 transition-colors ${dotClass}`}
+                  title={dotTitle}
+                />
               </div>
+              <p className="text-[11px] text-neutral-400 leading-tight truncate mt-0.5">
+                {brandSub}
+              </p>
             </div>
           </div>
 
-          <div className="flex items-center gap-2">
+          <div className="flex items-center gap-1.5 shrink-0">
             {info?.lan_url && (
               <button
                 type="button"
                 onClick={copyLanUrl}
-                className="hidden sm:inline-flex items-center gap-2 rounded-xl bg-neutral-900 hover:bg-neutral-800 border border-neutral-800 px-3 py-1.5 text-xs text-neutral-300 font-mono transition-colors cursor-pointer"
+                className="hidden sm:inline-flex items-center gap-1.5 rounded-[10px] bg-neutral-900 hover:bg-neutral-800 border border-neutral-700 px-2.5 py-1.5 text-xs text-neutral-300 font-mono transition-colors cursor-pointer"
                 title="Copy LAN address"
               >
                 {info.tls ? (
@@ -236,22 +270,22 @@ export default function App() {
             )}
             <button
               type="button"
-              onClick={() => void refreshDrives()}
-              className="inline-flex items-center gap-1.5 rounded-xl bg-neutral-900 hover:bg-neutral-800 border border-neutral-800 px-3 py-1.5 text-xs font-medium text-neutral-300 transition-colors cursor-pointer"
-              title="Refresh drive status"
+              onClick={() => void refreshDrives(true)}
+              className="inline-flex h-8 items-center justify-center rounded-[10px] bg-neutral-900 hover:bg-neutral-800 border border-neutral-700 px-2.5 text-neutral-100 transition-colors cursor-pointer"
+              title="Refresh"
+              aria-label="Refresh"
             >
-              <RefreshCw className="h-3.5 w-3.5" />
-              <span className="hidden sm:inline">Refresh</span>
+              <RefreshCw className={`h-[15px] w-[15px] ${refreshing ? 'animate-spin text-amber-400' : ''}`} />
             </button>
             {info?.require_pin && (
               <button
                 type="button"
                 onClick={() => void handleLogout()}
-                className="inline-flex items-center gap-1.5 rounded-xl bg-neutral-900 hover:bg-neutral-800 border border-neutral-800 px-3 py-1.5 text-xs font-medium text-neutral-400 hover:text-neutral-200 transition-colors cursor-pointer"
-                title="Lock session"
+                className="inline-flex h-8 items-center justify-center rounded-[10px] bg-neutral-900 hover:bg-neutral-800 border border-neutral-700 px-2.5 text-neutral-100 hover:text-amber-300 transition-colors cursor-pointer"
+                title="Lock"
+                aria-label="Lock"
               >
-                <LogOut className="h-3.5 w-3.5" />
-                <span className="hidden sm:inline">Lock</span>
+                <Lock className="h-[15px] w-[15px]" />
               </button>
             )}
           </div>

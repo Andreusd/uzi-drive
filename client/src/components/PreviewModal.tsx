@@ -1,6 +1,6 @@
 import { useEffect, useState } from 'react';
 import { Download, ExternalLink, FileText, Loader2, X } from 'lucide-react';
-import { formatBytes, getDownloadUrl, getStreamUrl } from '../api';
+import { fetchStreamText, formatBytes, getDownloadUrl, getStreamUrl } from '../api';
 import type { FileEntry } from '../types';
 
 interface PreviewModalProps {
@@ -36,11 +36,7 @@ export default function PreviewModal({ driveId, entry, onClose }: PreviewModalPr
       return;
     }
 
-    fetch(streamUrl)
-      .then((res) => {
-        if (!res.ok) throw new Error(`HTTP ${res.status}`);
-        return res.text();
-      })
+    fetchStreamText(driveId, entry.path)
       .then((txt) => {
         if (!cancelled) setTextContent(txt);
       })
@@ -54,7 +50,7 @@ export default function PreviewModal({ driveId, entry, onClose }: PreviewModalPr
     return () => {
       cancelled = true;
     };
-  }, [entry, streamUrl]);
+  }, [driveId, entry]);
 
   return (
     <div

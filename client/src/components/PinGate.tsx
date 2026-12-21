@@ -1,5 +1,5 @@
 import { useEffect, useRef, useState } from 'react';
-import { HardDrive, KeyRound, Loader2, ShieldCheck } from 'lucide-react';
+import { KeyRound, Loader2, ShieldCheck } from 'lucide-react';
 import { pairWithPin } from '../api';
 import type { ServerInfo } from '../types';
 
@@ -62,11 +62,13 @@ export default function PinGate({ info, onPaired }: PinGateProps) {
 
   return (
     <div className="min-h-screen bg-neutral-950 text-neutral-100 flex items-center justify-center p-4">
-      <div className="w-full max-w-sm rounded-2xl border border-neutral-800 bg-neutral-900/90 p-6 sm:p-7 shadow-2xl space-y-6">
+      <div className="w-full max-w-sm rounded-2xl border border-neutral-700 bg-neutral-900 p-6 sm:p-7 shadow-2xl space-y-6">
         <div className="flex flex-col items-center text-center space-y-3">
-          <div className="flex h-13 w-13 items-center justify-center rounded-2xl bg-gradient-to-br from-amber-500 to-orange-600 text-neutral-950 shadow-lg shadow-amber-500/20">
-            <HardDrive className="h-7 w-7" />
-          </div>
+          <img
+            src="/favicon.svg"
+            alt="UziDrive"
+            className="h-13 w-13 rounded-2xl shadow-lg shadow-amber-500/20"
+          />
           <div>
             <h1 className="text-xl font-bold tracking-tight text-neutral-100">UziDrive</h1>
             <p className="text-xs text-neutral-400 mt-1 flex items-center justify-center gap-1.5">

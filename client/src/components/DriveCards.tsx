@@ -94,8 +94,8 @@ export default function DriveCards({
             onClick={() => onSelectDrive(drive.drive_id)}
             className={`group relative rounded-2xl border p-5 transition-all duration-200 cursor-pointer ${
               isSelected
-                ? 'bg-neutral-900/95 border-amber-500/50 shadow-lg shadow-amber-500/5 ring-1 ring-amber-500/20'
-                : 'bg-neutral-900/60 border-neutral-800/90 hover:border-neutral-700 hover:bg-neutral-900/80'
+                ? 'bg-neutral-900 border-amber-500/60 shadow-lg shadow-amber-500/5 ring-1 ring-amber-500/20'
+                : 'bg-neutral-900/90 border-neutral-700 hover:border-neutral-600 hover:bg-neutral-900'
             }`}
           >
             {/* Header Row */}
