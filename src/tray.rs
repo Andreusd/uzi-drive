@@ -1,7 +1,7 @@
 //! Native Linux system tray indicator (StatusNotifierItem + DBusMenu) in pure Rust via `zbus`.
 
 use crate::auth::AuthManager;
-use crate::config::{AppConfig, DriveConfig, config_path, load_app_config, project_root};
+use crate::config::{AppConfig, DriveConfig, config_path, icons_dir, load_app_config};
 use crate::controller::{
     DriveState, DriveStatus, get_status, power_off, power_on, request_cancel, send_notification,
 };
@@ -1028,10 +1028,7 @@ pub async fn run_tray_loop(
         .await
         .map_err(|e| format!("Could not connect to D-Bus session bus: {e}"))?;
 
-    let icons_dir = project_root()
-        .join("icons")
-        .to_string_lossy()
-        .into_owned();
+    let icons_dir = icons_dir().to_string_lossy().into_owned();
     let app_cfg = load_app_config();
     let initial_pin = auth.as_ref().map(|a| a.pin()).unwrap_or_default();
     let web_toggleable = web_ctrl.is_some();

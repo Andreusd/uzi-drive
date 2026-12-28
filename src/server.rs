@@ -1,7 +1,7 @@
 //! Axum HTTPS/HTTP web server + PIN authentication + REST API + File Explorer + static SPA.
 
 use crate::auth::{AuthManager, COOKIE_NAME, PairResult, extract_request_token};
-use crate::config::{AppConfig, DriveConfig, VERSION, load_app_config, project_root, resolve_drive};
+use crate::config::{AppConfig, DriveConfig, VERSION, load_app_config, resolve_drive, web_dir};
 use crate::controller::{get_status, power_off, power_on, request_cancel};
 use crate::files::{
     FileAccessError, build_entry, build_zip_tempfile, create_folder, delete_path, get_mounted_root,
@@ -64,7 +64,7 @@ impl AppState {
             require_pin,
             tray_notify,
             drive_locks: Arc::new(StdMutex::new(HashMap::new())),
-            client_dist: project_root().join("client").join("dist"),
+            client_dist: web_dir(),
             config_override: None,
             root_override: None,
         }

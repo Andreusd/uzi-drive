@@ -14,6 +14,11 @@ pub fn home_dir() -> PathBuf {
 }
 
 pub fn config_dir() -> PathBuf {
+    if let Ok(xdg) = std::env::var("XDG_CONFIG_HOME")
+        && !xdg.trim().is_empty()
+    {
+        return PathBuf::from(xdg).join("uzidrive");
+    }
     home_dir().join(".config").join("uzidrive")
 }
 
@@ -21,31 +26,56 @@ pub fn config_path() -> PathBuf {
     config_dir().join("config.json")
 }
 
-pub fn project_root() -> PathBuf {
-    if let Ok(env_root) = std::env::var("UZIDRIVE_PROJECT_ROOT") {
-        let p = PathBuf::from(env_root);
-        if p.is_dir() {
-            return p;
-        }
-    }
-    if let Ok(cwd) = std::env::current_dir()
-        && (cwd.join("icons").is_dir() || cwd.join("client").join("dist").is_dir())
+pub fn data_dir() -> PathBuf {
+    if let Ok(custom) = std::env::var("UZIDRIVE_DATA_DIR")
+        && !custom.trim().is_empty()
     {
-        return cwd;
+        return PathBuf::from(custom);
     }
-    if let Ok(exe) = std::env::current_exe() {
-        let real = fs::canonicalize(&exe).unwrap_or(exe);
-        for ancestor in real.ancestors().skip(1).take(4) {
-            if ancestor.join("icons").is_dir() || ancestor.join("client").join("dist").is_dir() {
-                return ancestor.to_path_buf();
-            }
+    if let Ok(xdg) = std::env::var("XDG_DATA_HOME")
+        && !xdg.trim().is_empty()
+    {
+        return PathBuf::from(xdg).join("uzidrive");
+    }
+    home_dir().join(".local").join("share").join("uzidrive")
+}
+
+pub fn web_dir() -> PathBuf {
+    if let Ok(custom) = std::env::var("UZIDRIVE_WEB_DIR")
+        && !custom.trim().is_empty()
+    {
+        return PathBuf::from(custom);
+    }
+    let installed = data_dir().join("web");
+    if installed.is_dir() {
+        return installed;
+    }
+    if let Ok(cwd) = std::env::current_dir() {
+        let local = cwd.join("client").join("dist");
+        if local.is_dir() {
+            return local;
         }
     }
-    home_dir()
-        .join("Documents")
-        .join("Projects")
-        .join("UziDrive")
-        .join("uzi-drive")
+    installed
+}
+
+pub fn icons_dir() -> PathBuf {
+    if let Ok(custom) = std::env::var("UZIDRIVE_ICONS_DIR")
+        && !custom.trim().is_empty()
+    {
+        return PathBuf::from(custom);
+    }
+    let installed = data_dir().join("icons");
+    if installed.is_dir() {
+        return installed;
+    }
+    if let Ok(cwd) = std::env::current_dir() {
+        let local = cwd.join("icons");
+        if local.is_dir() {
+            return local;
+        }
+    }
+    installed
 }
 
 pub fn runtime_dir() -> PathBuf {
