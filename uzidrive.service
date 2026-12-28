@@ -6,12 +6,12 @@ Wants=network-online.target
 
 [Service]
 Type=simple
-WorkingDirectory=%h/Documents/Projects/UziDrive
+WorkingDirectory=%h/Documents/Projects/UziDrive/uzi-drive
 ExecStart=%h/.local/bin/uzidrive serve
 Restart=always
 RestartSec=5
 Environment=UZIDRIVE_ENABLE_TRAY=1
-Environment=UZIDRIVE_PROJECT_ROOT=%h/Documents/Projects/UziDrive
+Environment=UZIDRIVE_PROJECT_ROOT=%h/Documents/Projects/UziDrive/uzi-drive
 Environment=RUST_LOG=info
 Environment=PATH=%h/.local/bin:/usr/local/bin:/usr/bin:/bin
 

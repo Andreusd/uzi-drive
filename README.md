@@ -26,7 +26,7 @@ Built to extend external HDD lifespan by keeping drives safely spun down with th
 
 1. Run the one-time installer:
    ```bash
-   ~/Documents/Projects/UziDrive/scripts/install.sh
+   ~/Documents/Projects/UziDrive/uzi-drive/scripts/install.sh
    ```
 2. Edit `~/.config/uzidrive/config.json` with your drive(s) (`disk_by_id`, `crypto_uuid`, `mapper_name`, `mountpoint`, `usb3_port`, `usb2_port`).
 3. Save your BitLocker passphrase in GNOME Keyring (once per drive, or `--all` if shared):

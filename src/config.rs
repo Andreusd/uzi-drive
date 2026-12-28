@@ -41,7 +41,11 @@ pub fn project_root() -> PathBuf {
             }
         }
     }
-    home_dir().join("Documents").join("Projects").join("UziDrive")
+    home_dir()
+        .join("Documents")
+        .join("Projects")
+        .join("UziDrive")
+        .join("uzi-drive")
 }
 
 pub fn runtime_dir() -> PathBuf {
